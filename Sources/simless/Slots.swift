@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import AppKit
 
@@ -234,6 +235,7 @@ enum Slots {
     /// Returns the slot as launched: with a new port if its old one went to another program.
     @discardableResult
     static func launch(_ stopped: SlotRecord, idleMinutes: Int = 30, locale: String? = nil) throws -> SlotRecord {
+        try Native.requirePrepared(stopped)
         let slot = stopped.stats() == nil ? try GlobalState.withFreePort(stopped) : stopped
         if let team = try? Workspace.load(at: slot.worktree).settings().team { try RuntimeHost.refreshRuntime(slot, team: team) }
         var extra: [String] = []
@@ -241,71 +243,8 @@ enum Slots {
             extra += ["--simless-locale", locale, "-AppleLanguages", "(\(locale))",
                       "-AppleLocale", locale.replacingOccurrences(of: "-", with: "_")]
         }
-        if Native.isNative(slot) {
-            try launchNative(slot, idleMinutes: idleMinutes, extra: extra)
-            return slot
-        }
-        // Fixtures can read files in the repository (read-only), like tests can.
-        if let token = Sandbox.readToken(slot.worktree) { extra += ["--simless-sandbox", token] }
-        let t = now()
-        // By path, not bundle id: LaunchServices can hold several registrations
-        // for one id (older installs) and `open -b` may pick a stale one.
-        let installed = "\(slot.dir)/Debug-iphoneos/.XCInstall"
-        guard let wrapper = (try? FileManager.default.contentsOfDirectory(atPath: installed))?.first(where: { $0.hasSuffix(".app") }) else {
-            throw SimlessError("\(slot.slotID) is not installed; run `simless up`")
-        }
-        // Any instance not started by this launch (the install or test run's app,
-        // which isn't a host) would swallow `open`: macOS runs one instance per
-        // bundle id.
-        if slot.stats() == nil { terminateAll(slot) }
-        // The app's own startup can take a while on a busy machine: wait as long
-        // as the process is alive, and reopen only when it isn't running.
-        let startDeadline = now() + 60
-        var opened = 0.0
-        var restarts = 0
-        let patience: [Double] = [10, 20, 30]
-        while now() < startDeadline {
-            let instances = NSRunningApplication.runningApplications(withBundleIdentifier: slot.slotID)
-            // An instance that predates our open is not the host we asked for.
-            let launchedAt = Date(timeIntervalSinceReferenceDate: opened - 1)
-            if opened > 0, instances.contains(where: { ($0.launchDate ?? .distantPast) < launchedAt }) {
-                Log.debug("stale instance: launchDates \(instances.map { $0.launchDate.map { "\($0.timeIntervalSinceReferenceDate - opened)" } ?? "nil" })")
-                terminateAll(slot)
-                opened = 0
-            }
-            let running = !NSRunningApplication.runningApplications(withBundleIdentifier: slot.slotID).isEmpty
-            // Running but not serving: occasionally a launch never finishes starting
-            // (seen right after test runs). Restart it, with growing patience so a
-            // slow start on a loaded machine still gets time.
-            if running, opened > 0, now() - opened > patience[min(restarts, patience.count - 1)] {
-                Log.debug("host process not serving after \(Int(now() - opened))s; restarting it")
-                terminateAll(slot)
-                restarts += 1
-                opened = 0
-            }
-            if !running && now() - opened > 3 {
-                Log.debug("not running; opening (\(String(format: "%.1f", now() - t))s)")
-                // Timestamp before `open`: on a busy machine it can take seconds to
-                // return, and the new instance must not look older than the launch.
-                opened = now()
-                // The host's stderr names a trap (`Fatal error: ...`) when macOS
-                // writes no crash report (it limits repeated ones).
-                try? FileManager.default.removeItem(atPath: "\(slot.dir)/host.log")
-                let env = RuntimeHost.baseEnvironment(slot).sorted { $0.key < $1.key }.flatMap { ["--env", "\($0.key)=\($0.value)"] }
-                _ = try? Shell.run(["/usr/bin/open", "-g", "-j", "--stderr", "\(slot.dir)/host.log"] + env + [
-                                    "\(installed)/\(wrapper)", "--args",
-                                    "--simless-port", String(slot.port),
-                                    "--simless-idle", String(idleMinutes * 60)] + extra)
-            }
-            if let stats = slot.stats() {
-                Log.step("host \(slot.slotID) up on :\(slot.port) in \(secs(t))")
-                Previews.load(slot)
-                try reapplyPatch(slot, hostPatch: stats["patch"] as? Int ?? 0)
-                return slot
-            }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        throw SimlessError("host \(slot.slotID) did not start; see \(slot.dir)/install.log")
+        try launchNative(slot, idleMinutes: idleMinutes, extra: extra)
+        return slot
     }
 
     /// The native host: started directly, answering within a second or two. A
@@ -313,7 +252,9 @@ enum Slots {
     private static func launchNative(_ slot: SlotRecord, idleMinutes: Int, extra: [String]) throws {
         let t = now()
         if slot.stats() == nil { terminateAll(slot) }
-        let args = ["--simless-port", String(slot.port), "--simless-idle", String(idleMinutes * 60)] + extra
+        // Fork: launch arguments for the app, as in a scheme. Only for renders, never for tests.
+        let appArguments = (ProcessInfo.processInfo.environment["SIMLESS_APP_ARGUMENTS"] ?? "").split(separator: " ").map(String.init)
+        let args = ["--simless-port", String(slot.port), "--simless-idle", String(idleMinutes * 60)] + extra + appArguments
         let deadline = now() + 60
         let patience: [Double] = [10, 20, 30]
         var restarts = 0
@@ -334,7 +275,7 @@ enum Slots {
                     restarts += 1
                 }
                 started = now()
-                pid = try Native.launch(slot, env: RuntimeHost.baseEnvironment(slot), args: args, log: "\(slot.dir)/host.log")
+                pid = try Native.launch(slot, env: try RuntimeHost.baseEnvironment(slot), args: args, log: "\(slot.dir)/host.log")
             }
             if let stats = slot.stats() {
                 Log.step("host \(slot.slotID) up on :\(slot.port) in \(secs(t))")
@@ -379,8 +320,9 @@ enum Slots {
     static func stop(_ slot: SlotRecord) {
         if slot.kind == nil, let stats = slot.stats() {
             _ = try? slot.client(timeout: 2).call(["cmd": "stop"])
-            if let pid = stats["pid"] as? Int {
-                for _ in 0..<30 where kill(pid_t(pid), 0) == 0 { Thread.sleep(forTimeInterval: 0.1) }
+            let pid = Protection.pid(in: stats)
+            if pid > 0 {
+                for _ in 0..<30 where kill(pid, 0) == 0 { Thread.sleep(forTimeInterval: 0.1) }
             }
         }
         terminateAll(slot)

@@ -6,3 +6,5 @@ bench/results-*.json
 bench/config.json
 *.simless.xcodeproj/
 *.simless.xctestplan
+__pycache__/
+# __pycache__/ was added in this modified version.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import AppKit
 
@@ -649,29 +650,18 @@ enum UITestEngine {
         // Every run starts from a fresh install's data, like a simulator's
         // clones: what earlier runs saved (counters, history, settings) would
         // make results depend on how often the suite ran before.
-        // That launch also checks the slot: an install macOS won't open anymore
-        // is installed again, rather than failing every test it gets.
-        let settings = try ws.settings()
         DispatchQueue.concurrentPerform(iterations: slots.count) { i in
             let slot = slots[i]
             Slots.terminateAll(slot)
-            if Native.isNative(slot) { return Native.wipe(slot) }
-            let runtime = "\(slot.dir)/SimlessRuntime.dylib"
-            guard let app = try? RuntimeHost.installedApp(slot), !Cleanup.wipeContainer(app: app, runtime: runtime) else { return }
-            Log.step("\(slot.slotID)'s app wouldn't launch, installing it again")
-            do {
-                try Slots.prepare(slot, ws: ws, settings: settings, embedded: ws.config.embeddedBundles ?? true)
-                try Slots.install(slot, ws: ws)
-                if let app = try? RuntimeHost.installedApp(slot) { Cleanup.wipeContainer(app: app, runtime: runtime) }
-            } catch {
-                Log.info("note: installing \(slot.slotID) again failed (\(error))")
-            }
+            Native.wipe(slot)
         }
 
         // One folder per device, so a second device's run keeps the first one's screenshots.
         let artifacts = "\(ws.work)/ui-artifacts" + (args.values["--device"].map { $0 == ws.config.device ? "" : "-\($0)" } ?? "")
-        try? FileManager.default.removeItem(atPath: artifacts)
-        try mkdirp(artifacts)
+        for dir in [artifacts, Worker.logs(artifacts)] {
+            try? FileManager.default.removeItem(atPath: dir)
+            try mkdirp(dir)
+        }
         let results = Results()
         let group = DispatchGroup()
         for (i, shard) in shards.enumerated() where !shard.isEmpty {
@@ -729,7 +719,7 @@ enum UITestEngine {
         }
         let ok = r.failed.isEmpty && r.crashed.isEmpty && notRun.isEmpty
         if !ok, let note = SimulatorBranches.note(ws) { print("  \(note)") }
-        print("\(ok ? "PASSED" : "FAILED") in \(secs(t)) (screenshots of failures and logs: \(artifacts))")
+        print("\(ok ? "PASSED" : "FAILED") in \(secs(t)) (screenshots of failures and the app's logs: \(artifacts), the test runners' logs: \(Worker.logs(artifacts)))")
         return ok
     }
 
@@ -796,19 +786,35 @@ enum UITestEngine {
                 attempts += 1
                 let target = remaining[0].target
                 let batch = remaining.filter { $0.target == target }
-                let done = runBatch(batch, bundle: bundles[target] ?? "")
-                remaining.removeAll { done.contains($0) }
+                do {
+                    let done = try runBatch(batch, bundle: bundles[target] ?? "")
+                    remaining.removeAll { done.contains($0) }
+                } catch {
+                    // Fork: no runner without everything that protects it. Its tests fail and say why.
+                    for id in batch { results.fail(id.user, "the test runner was not started: \(error)") }
+                    remaining.removeAll { batch.contains($0) }
+                }
             }
+        }
+
+        /// Fork: where simless keeps the runners' output and the desks they ask at. Beside the artifacts, not in
+        /// them: a runner can write there, and could put a link in place of the file that simless opens.
+        static func logs(_ artifacts: String) -> String { "\(artifacts)-logs" }
+
+        /// Fork: the profile of the hosts it starts (IsolationProfile.swift), which may also write the run's
+        /// artifacts and its own desk. Without a slot nothing is allowed, so the runner doesn't start.
+        static func runnerProfile(_ env: [String: String], artifacts: String, desk: String? = nil) -> String {
+            let prefix = "SIMLESS_HOST_ENV_"
+            let host = env.filter { $0.key.hasPrefix(prefix) }.map { (String($0.key.dropFirst(prefix.count)), $0.value) }
+            return IsolationProfile.make(env: Dictionary(uniqueKeysWithValues: host), writable: [artifacts] + (desk.map { [$0] } ?? [])) ?? "(version 1)(deny default)"
         }
 
         /// Runs tests until xctest exits; returns the tests that are finished
         /// (passed, failed, or the one that hung or crashed the runner).
-        private func runBatch(_ batch: [TestID], bundle: String) -> Set<TestID> {
-            var env = ProcessInfo.processInfo.environment
-            // TEST_RUNNER_FOO reaches the tests as FOO, like with xcodebuild.
-            for (k, v) in env where k.hasPrefix("TEST_RUNNER_") { env[String(k.dropFirst("TEST_RUNNER_".count))] = v }
+        private func runBatch(_ batch: [TestID], bundle: String) throws -> Set<TestID> {
+            var env = UITestEngine.runnerEnvironment(ProcessInfo.processInfo.environment)
             env["SIMLESS_UI_PORT"] = String(slot.port)
-            env["SIMLESS_UI_APP"] = (try? RuntimeHost.installedApp(slot)) ?? ""
+            env["SIMLESS_UI_APP"] = try RuntimeHost.installedApp(slot)
             env["SIMLESS_UI_SLOT"] = slot.slotID
             env["SIMLESS_UI_LOG"] = "\(artifacts)/host\(index).log"
             env["SIMLESS_UI_ARTIFACTS"] = artifacts
@@ -817,17 +823,16 @@ enum UITestEngine {
             env["SIMLESS_UI_IDIOM"] = canvas.width < 600 ? "phone" : "pad"
             // The app's real launch, as XCUITest gives it: no SIMLESS_HEADLESS (apps
             // read it as "render host, skip side effects"); the runtime keeps it hidden.
-            for (k, v) in RuntimeHost.baseEnvironment(slot) where k != "SIMLESS_HEADLESS" { env["SIMLESS_HOST_ENV_\(k)"] = v }
-            if Native.isNative(slot) {
-                // Started directly, not with `open`: the shim runs the app's executable.
-                env["SIMLESS_UI_EXEC"] = (try? Native.executable(Native.app(slot))) ?? ""
-            } else {
-                env["SIMLESS_HOST_ENV_SIMLESS_SANDBOX_TOKENS"] = Sandbox.readToken(ws.root) ?? ""
-            }
+            for (k, v) in try RuntimeHost.baseEnvironment(slot) where k != "SIMLESS_HEADLESS" { env["SIMLESS_HOST_ENV_\(k)"] = v }
+            // Started directly, not with `open`: the shim runs the app's executable.
+            env["SIMLESS_UI_EXEC"] = Native.executable(try Native.app(slot))
+            let desk = try LaunchGuard.Desk(dir: "\(Self.logs(artifacts))/launch\(index)", slot: slot)
+            defer { desk.close() }
+            env["SIMLESS_UI_LAUNCH_DESK"] = desk.dir
             env["SIMLESS_HOST_ENV_SIMLESS_DEVICE_MODEL"] = canvas.width < 600 ? "iPhone" : "iPad"
 
             let selection = batch.map(\.xctest).joined(separator: ",")
-            let log = "\(artifacts)/runner\(index).log"
+            let log = "\(Self.logs(artifacts))/runner\(index).log"
             var done = Set<TestID>()
             var current: (TestID, Double)?
             let byName = Dictionary(batch.map { ("\($0.cls)/\($0.method)", $0) }, uniquingKeysWith: { a, _ in a })
@@ -835,7 +840,13 @@ enum UITestEngine {
             let failRe = try! NSRegularExpression(pattern: #"^(.*?):(\d+): error: -\[(?:[\w.]+\.)?(\w+) (\w+)\] : (.*)$"#)
             let skipRe = try! NSRegularExpression(pattern: #"-\[(?:[\w.]+\.)?(\w+) (\w+)\] : Test skipped(?: - (.*))?$"#)
             var skipReasons: [String: String] = [:]
-            let r = try? Shell.stream(["xcrun", "xctest", "-XCTest", selection, bundle], cwd: ws.root, logPath: log, env: env, onLine: { raw in
+            // Fork: the runner gets the hosts' sandbox too, and the host it starts inherits it.
+            // xctest is looked up out here: in the sandbox xcrun can't write its cache, and takes 3 s.
+            let xctest = (try? Shell.check(["xcrun", "--find", "xctest"]))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let command = ["/usr/bin/sandbox-exec", "-p", Self.runnerProfile(env, artifacts: artifacts, desk: desk.dir)]
+                + (xctest.hasPrefix("/") ? [xctest] : ["/usr/bin/xcrun", "xctest"]) + ["-XCTest", selection, bundle]
+            env["SIMLESS_HOST_ENV_SIMLESS_ISOLATE_INHERITED"] = "1"
+            let r = try? Shell.stream(command, cwd: ws.root, logPath: log, env: env, onLine: { raw in
                 let line = visibleText(raw)
                 let range = NSRange(line.startIndex..., in: line)
                 if let m = failRe.firstMatch(in: line, range: range), let f = Range(m.range(at: 1), in: line), let l = Range(m.range(at: 2), in: line),
@@ -881,6 +892,16 @@ enum UITestEngine {
             if done.isEmpty { done = Set(batch) }
             return done
         }
+    }
+
+    /// Fork: what the test runner gets of the shell's environment: these names only, since a shell often holds
+    /// passwords and tokens. A variable meant for the tests is called TEST_RUNNER_FOO and reaches them as FOO, like with xcodebuild.
+    static func runnerEnvironment(_ shell: [String: String]) -> [String: String] {
+        let names: Set = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "DEVELOPER_DIR", "TOOLCHAINS", "__CF_USER_TEXT_ENCODING",
+                          "SIMLESS_PERMISSIONS", "SIMLESS_DYNAMIC_TYPE", "SIMLESS_UI_TRACE", "SIMLESS_UI_TIMEOUT_SCALE"]
+        var env = shell.filter { names.contains($0.key) || $0.key.hasPrefix("LC_") }
+        for (k, v) in shell where k.hasPrefix("TEST_RUNNER_") { env[String(k.dropFirst("TEST_RUNNER_".count))] = v }
+        return env
     }
 
     // MARK: - Results

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 import UIKit
@@ -16,13 +17,17 @@ enum Menus {
         let title: String
         let identifier: String
         let destructive: Bool
+        /// A disabled row is shown and does nothing.
+        let enabled: Bool
         /// A submenu: on an iPhone it's a row that opens its own items.
         var submenu: UIMenu? { element as? UIMenu }
         init(_ element: UIMenuElement) {
             self.element = element
             title = element.title
             identifier = (element as NSObject).value(forKey: "accessibilityIdentifier") as? String ?? ""
-            destructive = (element as? UIAction)?.attributes.contains(.destructive) ?? false
+            let attributes = (element as? UIAction)?.attributes ?? (element as? UICommand)?.attributes ?? []
+            destructive = attributes.contains(.destructive)
+            enabled = !attributes.contains(.disabled)
         }
 
         func perform(sender: AnyObject?) {
@@ -135,6 +140,8 @@ enum Menus {
         var v: UIView? = start
         while let cur = v {
             if let c = cur as? UIControl, c.showsMenuAsPrimaryAction {
+                // Turned off, its menu stays closed.
+                guard c.isEnabled else { return false }
                 let interaction = c.interactions.compactMap { $0 as? UIContextMenuInteraction }.first
                 let config = interaction.flatMap { i in i.delegate?.contextMenuInteraction(i, configurationForMenuAtLocation: c.convert(point, from: nil)) }
                 // SwiftUI fills a Menu's items when UIKit says the menu is about to show.
@@ -182,7 +189,9 @@ enum Menus {
         func flatten(_ m: UIMenu) {
             for child in m.children {
                 // Inline menus are sections of this one; the rest are rows that open.
-                if let sub = child as? UIMenu, sub.options.contains(.displayInline) || sub.title.isEmpty { flatten(sub) } else { items.append(Item(child)) }
+                if let sub = child as? UIMenu, sub.options.contains(.displayInline) || sub.title.isEmpty { flatten(sub); continue }
+                if (child as? UIAction)?.attributes.contains(.hidden) == true { continue }
+                items.append(Item(child))
             }
         }
         flatten(menu)
@@ -217,7 +226,7 @@ enum Menus {
         for (i, item) in open.items.enumerated() {
             let r = f.items[i]
             var n: [String: Any] = ["ref": addRef(item), "parent": 0, "type": itemType, "label": item.title,
-                                    "frame": [r.minX, r.minY, r.width, r.height], "enabled": true, "hittable": true]
+                                    "frame": [r.minX, r.minY, r.width, r.height], "enabled": item.enabled, "hittable": true]
             if !item.identifier.isEmpty { n["id"] = item.identifier }
             out.append(n)
         }
@@ -228,10 +237,12 @@ enum Menus {
     /// in its place, anywhere else just closes it.
     static func tap(at point: CGPoint, ref: NSObject?) -> Bool {
         guard let open, let f = frames() else { return false }
+        if let item = ref as? Item, !item.enabled { return true }
         guard let item = (ref as? Item) ?? f.items.firstIndex(where: { $0.contains(point) }).map({ open.items[$0] }) else {
             close()
             return true
         }
+        guard item.enabled else { return true }
         if let submenu = item.submenu {
             show(submenu, anchor: open.anchor, sender: open.sender)
         } else {

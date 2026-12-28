@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 // Native hosts (SIMLESS_NATIVE=1): the app's iOS build, retagged for Mac
 // Catalyst and started directly by simless, outside the app sandbox. This
@@ -13,6 +14,7 @@
 import Foundation
 import Security
 import ObjectiveC
+import UIKit
 
 enum NativeHost {
     static var enabled = false
@@ -23,6 +25,14 @@ enum NativeHost {
         scopePreferenceSuites()
         Keychain.shared.load()
         suppressMacMenus()
+        PhoneText.install()
+        // Unit test hosts stand in for a device: windows get its canvas (UnitCanvas), and here its screen and status bar.
+        let env = ProcessInfo.processInfo.environment
+        let canvas = (env["SIMLESS_UNIT_CANVAS"] ?? "").split(separator: ",").compactMap { Double($0) }
+        if env["SIMLESS_UI"] != "1", canvas.count == 4, canvas[0] < 600 {
+            PhoneScreen.install(width: canvas[0], height: canvas[1])
+            PhoneStatusBar.install(width: canvas[0], safeTop: canvas[2])
+        }
     }
 
     /// A Mac Catalyst app shows UIKit's edit and context menus as AppKit menus,
@@ -72,6 +82,8 @@ enum NativeHost {
     private static func scopePreferenceSuites() {
         guard let slot = ProcessInfo.processInfo.environment["SIMLESS_SLOT_ID"], !slot.isEmpty else { return }
         let original = ProcessInfo.processInfo.environment["SIMLESS_ORIGINAL_BUNDLE_ID"] ?? ""
+        // Fork: the same names when a test empties a domain, and never the Mac's own settings.
+        PreferenceDomains.install(slot: slot, original: original)
         let sel = NSSelectorFromString("initWithSuiteName:")
         guard let m = class_getInstanceMethod(UserDefaults.self, sel) else { return }
         typealias Init = @convention(c) (AnyObject, Selector, NSString?) -> AnyObject?
@@ -83,6 +95,91 @@ enum NativeHost {
             return call(obj, sel, scoped as NSString)
         }
         method_setImplementation(m, imp_implementationWithBlock(block))
+    }
+}
+
+/// Replaces a method; `make` gets the original implementation. False when this UIKit has no such method.
+@discardableResult
+private func replaceMethod(_ cls: AnyClass?, _ name: String, _ make: (IMP, Selector) -> Any) -> Bool {
+    let sel = NSSelectorFromString(name)
+    guard let cls, let m = class_getInstanceMethod(cls, sel) else { runtimeLog("no -[\(cls.map(NSStringFromClass) ?? "?") \(name)]"); return false }
+    method_setImplementation(m, imp_implementationWithBlock(make(method_getImplementation(m), sel)))
+    return true
+}
+
+// MARK: - Text fields
+
+/// On focus, a text field on the Mac selects all its text, and an iPhone puts the cursor at the end. UIKit asks the
+/// field: 0 is the end, 2 (the Mac's) and 3 select all, and 3 is also the iPhone's for `clearsOnInsertion`.
+enum PhoneText {
+    static func install() {
+        replaceMethod(UITextField.self, "textSelectionBehavior") { original, sel in
+            let call = unsafeBitCast(original, to: (@convention(c) (UITextField, Selector) -> Int32).self)
+            let block: @convention(block) (UITextField) -> Int32 = { field in field.clearsOnInsertion ? call(field, sel) : 0 }
+            return block
+        }
+    }
+}
+
+// MARK: - The device's screen
+
+/// UIKit and SwiftUI round layout to whole pixels, and the Mac has 2 per point where an iPhone has 3:
+/// a row is 213.5 points high on the one and 213 on the other.
+enum PhoneScreen {
+    static func install(width: Double, height: Double) {
+        // Only the phones with a home button have 2.
+        let scale: CGFloat = height < 700 ? 2 : 3
+        for name in ["scale", "_scale", "nativeScale", "_nativeScale"] {
+            replaceMethod(UIScreen.self, name) { _, _ in
+                let block: @convention(block) (AnyObject) -> CGFloat = { _ in scale }
+                return block
+            }
+        }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        replaceMethod(UIScreen.self, "bounds") { _, _ in
+            let block: @convention(block) (AnyObject) -> CGRect = { _ in bounds }
+            return block
+        }
+        // A connected scene has the scale of the display macOS picked, and hands it to every view and to
+        // `UITraitCollection.current`.
+        NotificationCenter.default.addObserver(forName: UIScene.willConnectNotification, object: nil, queue: nil) { note in
+            MainActor.assumeIsolated { (note.object as? UIWindowScene)?.traitOverrides.displayScale = scale }
+        }
+    }
+}
+
+// MARK: - The status bar
+
+/// A Mac has no status bar, so a scene's manager reports a hidden one with no style.
+/// An iPhone's follows what the topmost full-screen window's controllers ask for.
+enum PhoneStatusBar {
+    /// Under the Dynamic Island (safe area 62) the bar is 54 points high.
+    static func height(safeTop: Double) -> Double { safeTop >= 59 ? 54 : safeTop }
+
+    static func install(width: Double, safeTop: Double) {
+        let bar = CGRect(x: 0, y: 0, width: width, height: height(safeTop: safeTop))
+        let style: @convention(block) (UIStatusBarManager) -> Int = { m in
+            MainActor.assumeIsolated { decides(m, "_effectiveStatusBarStyleViewController")?.preferredStatusBarStyle ?? .default }.rawValue
+        }
+        let hidden: @convention(block) (UIStatusBarManager) -> Bool = { m in
+            MainActor.assumeIsolated { decides(m, "_effectiveStatusBarHiddenViewController")?.prefersStatusBarHidden ?? false }
+        }
+        let frame: @convention(block) (UIStatusBarManager) -> CGRect = { m in hidden(m) ? .zero : bar }
+        replaceMethod(UIStatusBarManager.self, "statusBarStyle") { _, _ in style }
+        for name in ["statusBarHidden", "isStatusBarHidden"] { replaceMethod(UIStatusBarManager.self, name) { _, _ in hidden } }
+        replaceMethod(UIStatusBarManager.self, "statusBarFrame") { _, _ in frame }
+    }
+
+    @MainActor private static func decides(_ manager: UIStatusBarManager, _ role: String) -> UIViewController? {
+        let affects = NSSelectorFromString("_canAffectStatusBarAppearance")
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.statusBarManager === manager }
+        // `windows` has the backmost first; of the same level, the last one shown is in front.
+        let window = scene?.windows.filter { w in
+            guard !w.isHidden, w.rootViewController != nil, w.responds(to: affects) else { return false }
+            return unsafeBitCast(w.method(for: affects), to: (@convention(c) (AnyObject, Selector) -> Bool).self)(w, affects)
+        }.enumerated().max { ($0.element.windowLevel, $0.offset) < ($1.element.windowLevel, $1.offset) }?.element
+        guard let root = window?.rootViewController else { return nil }
+        return root.responds(to: NSSelectorFromString(role)) ? root.perform(NSSelectorFromString(role))?.takeUnretainedValue() as? UIViewController ?? root : root
     }
 }
 

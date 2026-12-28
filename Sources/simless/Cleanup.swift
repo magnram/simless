@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -16,17 +17,31 @@ enum Cleanup {
     static let keepPatches = 3
     static let compileCacheLimitGB = 8.0
 
-    /// Stops the host, unregisters the install, deletes the slot directory.
-    static func removeSlot(_ slot: SlotRecord) {
-        Slots.stop(slot)
-        Slots.terminateAll(slot)   // test and UI-test hosts don't answer the render protocol
-        removeSlotDir(slot.dir)
+    /// Fork: whether a process runs from the slot's folder, or a test run
+    /// says it goes on in the slot's worktree. Such a slot is never cleaned up.
+    static func isLive(_ slotID: String, worktree: String? = nil) -> Bool {
+        Native.hasProcess(under: "\(Paths.slots)/\(slotID)") || worktree.map { w in Budget.running().contains { $0.worktree == w } } ?? false
     }
 
-    private static func removeSlotDir(_ dir: String) {
+    /// Fork: removes the slot, unless a command uses it. Says so with `log` first. Whether it's gone.
+    static func removeUnused(_ slot: SlotRecord, _ log: () -> Void = {}) throws -> Bool {
+        try SlotLock.ifUnused(slot.slotID) { log(); try removeSlot(slot) }
+    }
+
+    /// Stops the host, unregisters the install, deletes the slot directory.
+    static func removeSlot(_ slot: SlotRecord) throws {
+        Slots.stop(slot)
+        Slots.terminateAll(slot)   // test and UI-test hosts don't answer the render protocol
+        try removeSlotDir(slot.dir)
+    }
+
+    private static func removeSlotDir(_ dir: String) throws {
+        // Fork: never between another command's check of the app's record and its start.
+        let lock = try SlotLock.changing((dir as NSString).lastPathComponent)
+        defer { lock.unlock() }
         let installed = "\(dir)/Debug-iphoneos/.XCInstall"
         for app in (try? FileManager.default.contentsOfDirectory(atPath: installed)) ?? [] where app.hasSuffix(".app") {
-            wipeContainer(app: "\(installed)/\(app)", runtime: "\(dir)/SimlessRuntime.dylib")
+            // Fork: its data container stays. Emptying it takes a start of the app, and that has no isolation.
             _ = try? Shell.run([lsregister, "-u", "\(installed)/\(app)"], useXcode: false)
         }
         // A native slot's data is its home folder (deleted with the slot) and its
@@ -40,25 +55,6 @@ enum Cleanup {
         }
         removeCrashReports(slotID: (dir as NSString).lastPathComponent, olderThan: 0)
         try? FileManager.default.removeItem(atPath: dir)
-    }
-
-    /// Empties the slot app's data container. macOS protects app containers
-    /// from other processes, so the app does it itself: launched with
-    /// SIMLESS_WIPE=1, SimlessRuntime deletes its files and quits.
-    /// Returns false when the app wouldn't launch at all.
-    @discardableResult
-    static func wipeContainer(app: String, runtime: String) -> Bool {
-        guard exists(runtime) else { return true }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = ["-W", "-g", "-j", "-n", "--env", "DYLD_INSERT_LIBRARIES=\(runtime)", "--env", "SIMLESS_WIPE=1", app]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        let deadline = now() + 20
-        while p.isRunning && now() < deadline { Thread.sleep(forTimeInterval: 0.1) }
-        if p.isRunning { p.terminate(); return true }
-        return p.terminationStatus == 0
     }
 
     /// Crash reports macOS wrote for simless hosts (a slot's, or every slot's),
@@ -105,54 +101,55 @@ enum Cleanup {
         return Date().timeIntervalSinceReferenceDate - mtime(marker) > missingGrace
     }
 
-    /// Cheap enough to run on every invocation.
-    static func collectGarbage() {
-        _ = try? withLock("state") {
-            var state = GlobalState.load()
-            let gone = state.slots.filter { goneForGood($0.worktree) }
-            for slot in gone {
-                Log.step("cleaning up \(slot.slotID): worktree \(slot.worktree) no longer exists")
-                removeSlot(slot)
-                try? FileManager.default.removeItem(atPath: Paths.workDir(forWorktree: slot.worktree))
-            }
-            state.slots.removeAll { s in gone.contains { $0.slotID == s.slotID } }
-            if !gone.isEmpty { try state.save() }
-
-            // Slot dirs no record points at (e.g. after a crash mid-`simless up`).
-            let known = Set(state.slots.map(\.slotID))
-            for dir in (try? FileManager.default.contentsOfDirectory(atPath: Paths.slots)) ?? [] where !known.contains(dir) {
-                removeSlotDir("\(Paths.slots)/\(dir)")
-            }
-            // Worktrees that exist but haven't used simless for two weeks: their
-            // hosts, slots and builds go (`simless up` makes them again).
-            let stale = state.slots.filter { slot in
-                let work = Paths.workDir(forWorktree: slot.worktree)
-                let used = exists("\(work)/last-used") ? mtime("\(work)/last-used") : mtime(work)
-                return used > 0 && Date().timeIntervalSinceReferenceDate - used > unusedDays * 86_400
-            }
-            for slot in stale {
-                Log.step("cleaning up \(slot.slotID): \(slot.worktree) hasn't used simless for \(Int(unusedDays)) days")
-                removeSlot(slot)
-                try? FileManager.default.removeItem(atPath: Paths.workDir(forWorktree: slot.worktree))
-            }
-            if !stale.isEmpty {
-                state.slots.removeAll { s in stale.contains { $0.slotID == s.slotID } }
-                try state.save()
-            }
+    /// Cheap enough to run on every invocation. Throws, with nothing deleted, when the state can't be read.
+    static func collectGarbage() throws {
+        try withLock("state") {
+            let known = Set(try collectSlots().slots.map(\.slotID))
             // Crash reports of simless hosts, after a day.
             removeCrashReports(olderThan: 86_400)
-            Native.removeOrphanPreferences(known: Set(state.slots.map(\.slotID)))
-            // Build caches of worktrees that no longer exist.
-            let work = "\(Paths.cache)/work"
-            for dir in (try? FileManager.default.contentsOfDirectory(atPath: work)) ?? [] {
-                let owner = try? String(contentsOfFile: "\(work)/\(dir)/worktree.txt", encoding: .utf8)
-                // Unmarked and recent: possibly being created right now.
-                let recent = Date().timeIntervalSinceReferenceDate - mtime("\(work)/\(dir)") < 1800
-                if owner.map({ goneForGood($0) }) ?? !recent {
-                    try? FileManager.default.removeItem(atPath: "\(work)/\(dir)")
-                }
+            Native.removeOrphanPreferences(known: known)
+        }
+    }
+
+    /// The part of `collectGarbage` inside simless's own cache; returns the state it leaves. Under the "state" lock.
+    static func collectSlots() throws -> GlobalState {
+        var state = try GlobalState.load()
+        /// Removes these slots and their worktrees' builds, but no slot in use (and nothing of its worktree).
+        func remove(_ slots: [SlotRecord], _ why: (SlotRecord) -> String) throws {
+            for (worktree, group) in Dictionary(grouping: slots, by: \.worktree) where !group.contains(where: { isLive($0.slotID, worktree: worktree) }) {
+                var removed: [String] = []
+                for slot in group where try removeUnused(slot, { Log.step("cleaning up \(slot.slotID): \(why(slot))") }) { removed.append(slot.slotID) }
+                state.slots.removeAll { removed.contains($0.slotID) }
+                if !removed.isEmpty { try state.save() }
+                if removed.count == group.count { try? FileManager.default.removeItem(atPath: Paths.workDir(forWorktree: worktree)) }
             }
         }
+        try remove(state.slots.filter { goneForGood($0.worktree) }) { "worktree \($0.worktree) no longer exists" }
+
+        // Slot dirs no record points at (e.g. after a crash mid-`simless up`).
+        let known = Set(state.slots.map(\.slotID))
+        for dir in (try? FileManager.default.contentsOfDirectory(atPath: Paths.slots)) ?? [] where !known.contains(dir) && !isLive(dir) {
+            _ = try SlotLock.ifUnused(dir) { try removeSlotDir("\(Paths.slots)/\(dir)") }
+        }
+        // Worktrees that exist but haven't used simless for two weeks: their
+        // hosts, slots and builds go (`simless up` makes them again).
+        try remove(state.slots.filter { slot in
+            let work = Paths.workDir(forWorktree: slot.worktree)
+            let used = exists("\(work)/last-used") ? mtime("\(work)/last-used") : mtime(work)
+            return used > 0 && Date().timeIntervalSinceReferenceDate - used > unusedDays * 86_400
+        }) { "\($0.worktree) hasn't used simless for \(Int(unusedDays)) days" }
+        // Build caches of worktrees that no longer exist.
+        let work = "\(Paths.cache)/work"
+        let kept = Set(state.slots.map { Paths.workDir(forWorktree: $0.worktree) })
+        for dir in (try? FileManager.default.contentsOfDirectory(atPath: work)) ?? [] where !kept.contains("\(work)/\(dir)") {
+            let owner = try? String(contentsOfFile: "\(work)/\(dir)/worktree.txt", encoding: .utf8)
+            // Unmarked and recent: possibly being created right now.
+            let recent = Date().timeIntervalSinceReferenceDate - mtime("\(work)/\(dir)") < 1800
+            if owner.map({ goneForGood($0) }) ?? !recent {
+                try? FileManager.default.removeItem(atPath: "\(work)/\(dir)")
+            }
+        }
+        return state
     }
 
     /// Keeps the newest patches of this worktree (the newest one is re-applied on relaunch).
@@ -223,12 +220,12 @@ enum Cleanup {
     /// worktrees that used simless least recently go first (`simless up` there
     /// makes them again), then the shared compilation cache. The current
     /// worktree's are kept.
-    static func enforceDiskLimit(keeping current: Workspace) {
+    static func enforceDiskLimit(keeping current: Workspace) throws {
         let limit = diskLimitGB(current)
         var total = sizeGB(Paths.cache)
         guard total > limit else { return }
-        _ = try? withLock("state") {
-            var state = GlobalState.load()
+        try withLock("state") {
+            var state = try GlobalState.load()
             let work = "\(Paths.cache)/work"
             let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: work)) ?? []).map { "\(work)/\($0)" }
                 // Not one in use: another session may be testing there right now.
@@ -237,14 +234,17 @@ enum Cleanup {
             for dir in dirs where total > limit {
                 let owner = (try? String(contentsOfFile: "\(dir)/worktree.txt", encoding: .utf8)) ?? dir
                 let slots = state.slots.filter { Paths.workDir(forWorktree: $0.worktree) == dir }
+                // Fork: a test longer than an hour leaves the folder's time old, so look at what runs too.
+                if slots.contains(where: { isLive($0.slotID, worktree: $0.worktree) }) { continue }
                 let freed = sizeGB(dir) + slots.reduce(0) { $0 + sizeGB("\(Paths.slots)/\($1.slotID)") }
-                for slot in slots { removeSlot(slot) }
-                state.slots.removeAll { s in slots.contains { $0.slotID == s.slotID } }
+                let removed = Set(try slots.filter { try removeUnused($0) }.map(\.slotID))
+                state.slots.removeAll { removed.contains($0.slotID) }
+                try state.save()
+                guard removed.count == slots.count else { continue }
                 try? FileManager.default.removeItem(atPath: dir)
                 total -= freed
                 Log.step(String(format: "disk: simless was over %.0f GB, freed %.1f GB of builds for %@ (used least recently)", limit, freed, owner))
             }
-            try state.save()
         }
         if total > limit {
             let freed = sizeGB(CompilationCache.shared)
@@ -297,8 +297,13 @@ enum Cleanup {
     /// the agent and the files in your repos (SimlessKit, fixtures, config).
     static func clean(all: Bool) throws {
         if all {
-            let state = GlobalState.load()
-            for slot in state.slots { removeSlot(slot) }
+            let state = try GlobalState.load()
+            // Fork: nothing goes while another session tests, and what every simless relies on stays.
+            let busy = Set(Budget.running().map(\.worktree))
+            if !busy.isEmpty { throw SimlessError("a test run is going on in \(busy.sorted().joined(separator: ", ")); simless deleted nothing") }
+            for slot in state.slots where try !removeUnused(slot) {
+                throw SimlessError("another simless command uses \(slot.slotID); wait for it, then run this again")
+            }
             removeCrashReports(olderThan: 0)
             // Every worktree simless built for (slot records and build-cache owner
             // markers), so generated project variants go too.
@@ -311,7 +316,7 @@ enum Cleanup {
                 if let ws = try? Workspace.load(at: root) { removeGenerated(ws: ws) }
             }
             let fm = FileManager.default
-            for item in (try? fm.contentsOfDirectory(atPath: Paths.cache)) ?? [] {
+            for item in (try? fm.contentsOfDirectory(atPath: Paths.cache)) ?? [] where item != "locks" && item != LaunchGuard.stopFileName {
                 try? fm.removeItem(atPath: "\(Paths.cache)/\(item)")
             }
             print("removed all simless hosts, slots and caches (\(Paths.cache))")
@@ -319,8 +324,8 @@ enum Cleanup {
             let ws = try Workspace.load()
             let settings = try? ws.settings()
             // The render slot and its test and UI-test siblings.
-            for slot in GlobalState.load().slots where settings.map({ $0.bundleID == slot.bundleBase }) ?? false && slot.worktree == ws.root {
-                removeSlot(slot)
+            for slot in try GlobalState.load().slots where settings.map({ $0.bundleID == slot.bundleBase }) ?? false && slot.worktree == ws.root {
+                guard try removeUnused(slot) else { throw SimlessError("another simless command uses \(slot.slotID); wait for it, then run this again") }
                 try GlobalState.release(slot)
             }
             try? FileManager.default.removeItem(atPath: ws.work)

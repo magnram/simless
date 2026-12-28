@@ -3,6 +3,16 @@
 <!-- One section per version: `## 0.1.0 (2026-10-09)`. Notes for the next
      release go under `## Unreleased`. -->
 
+## Unreleased (changes in this modified version, after commit b930130 of abacusai/simless)
+
+- **Test and UI hosts keep their connection.** macOS closes a process's network sockets about 0.1 s after a host starts, so simless now talks to these hosts through a Unix socket in the slot's folder. A host gets two attempts to start, and a second attempt is printed.
+- **UI tests fail where XCUITest fails.** Acting on or reading an element that matches several times or not at all, a tap on something that is covered or off the screen, `typeText` without keyboard focus, and an action the app didn't do now fail the test. Pinch, rotate and two-finger tap say that they need the simulator. Taps on disabled controls, menu items and alert buttons do nothing.
+- **A tap waits until the app is idle, and checks where the element is at that moment.** Right after a launch it could land where the tab bar was still being laid out.
+- **A low sheet moves up above the keyboard, and an element behind a bar is scrolled clear of it before a tap**, as on an iPhone.
+- **Renders look like an iPhone's.** Text has iOS's width, line height and weight, semantic colors have iOS's values in light and dark mode, and pictures are 3x and sRGB with glass, active buttons and a status bar. A sheet comes up from the bottom edge, below the status bar. Phone canvases get the phone idiom by default (`--idiom pad` for the old way). Hosts are light whatever the Mac is set to.
+- **`"isolate": true` closes more.** A host writes only its slot's home and socket (before: the whole slot, and everything outside the user's home, `/tmp` and `/Volumes`), saves preferences only under its slot's id, reads no temporary folder of the user, and connects to nothing but its own port and socket, so no DNS and no other program's Unix socket. iCloud, push, Apple events, LaunchServices registration and signals to other programs are denied. The UI test runner has the same profile, plus its artifacts.
+- **`simless frames`** takes a series of pictures while an animation runs, each with its time.
+
 ## 0.8.0 (2026-12-13)
 
 Apps no longer need anything from simless in their sources, plus fixes and features from people's forks of simless. Thanks to Krzysztof Wesolowski, Stacy McCarrell, Jeremy Levine, Justin Ekins and Alaric Cole, whose forks most of this release comes from. Existing projects keep working as they are, no `simless init` is needed. On our largest app (705 fixtures, 3856 tests), warm `up`, `render all` and a cold host start take the same time as 0.7.4, and a single render is faster.

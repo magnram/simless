@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -65,14 +66,15 @@ enum Act {
         return steps
     }
 
-    static func run(_ args: Args) throws {
-        guard args.positional.count >= 2 else { throw SimlessError(usage) }
+    /// `recorder` (`simless frames`) takes pictures from the last step on.
+    static func run(_ args: Args, recorder: FrameRecorder? = nil) throws {
+        guard args.positional.count >= (recorder == nil ? 2 : 1) else { throw SimlessError(recorder == nil ? usage : FrameRecorder.usage) }
         let fixture = args.positional[0]
         let steps = try parse(Array(args.positional.dropFirst()))
         let ws = try Workspace.load()
         let slot = try runningSlot(ws)
-        if (slot.stats()?["kit"] as? Int ?? 1) < actKit {
-            throw SimlessError("`simless act` needs a newer \(ws.config.kitFile); run `simless init`, then `simless up`")
+        if (slot.stats()?["kit"] as? Int ?? 1) < (recorder == nil ? actKit : framesKit) {
+            throw SimlessError("`simless \(recorder == nil ? "act" : "frames")` needs a newer \(ws.config.kitFile); run `simless init`, then `simless up`")
         }
         var options = Render.Options(dark: args.flags.contains("--dark"), device: args.values["--device"] ?? ws.config.device,
                                      json: args.flags.contains("--json"))
@@ -81,7 +83,7 @@ enum Act {
         options.idiom = ws.phoneIdiom(args.values["--idiom"])
         options.checks = ws.config.checks ?? .init()
         options.hide = ws.config.hide ?? []
-        if let png = args.values["--png"] {
+        if let png = args.values["--png"], recorder == nil {
             if png.hasSuffix("/") { try mkdirp(png) }
             options.pngPath = png.hasSuffix("/") ? "\(png)\(fixture)-act.png" : png
         }
@@ -106,8 +108,9 @@ enum Act {
         // The render gave the fresh screen a frame, so the first step acts on sight; after a step that
         // didn't settle, a target must hold still first (see Readiness).
         var settled = true
-        for step in steps {
+        for (i, step) in steps.enumerated() {
             do {
+                if i == steps.count - 1 { try recorder?.start(client) }
                 let how = try perform(step, client: client, canvas: c, settled: &settled) { try readTree() }
                 lines.append("  ✓ \(step.text)" + (how.map { " (\($0))" } ?? ""))
             } catch {
@@ -115,6 +118,15 @@ enum Act {
                 failed = "\(step.text): \(error)"
                 break
             }
+        }
+        if let recorder, failed == nil {
+            if steps.isEmpty {
+                // No step: the screen as it comes up.
+                try recorder.start(client)
+                _ = try client.call(render.merging(["cmd": "render"]) { $1 })
+            }
+            print(lines.joined(separator: "\n"))
+            return try recorder.finish(client, json: options.json)
         }
         var tree = try readTree(image: options.pngPath != nil)
         let inside = nested((try? client.call(["cmd": "ui.snapshot"])) ?? [:])

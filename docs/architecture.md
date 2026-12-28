@@ -1,3 +1,5 @@
+<!-- Changed in a modified version of abacusai/simless, see NOTICE. -->
+
 # Architecture
 
 simless gives coding agents a fast, headless way to check SwiftUI screens and run unit and UI tests without the iOS Simulator. This document explains how it works. [findings.md](findings.md) explains why it works this way.
@@ -38,7 +40,17 @@ The app now runs outside the app sandbox, so simless gives it what the sandbox g
 | `isiOSAppOnMac == true` | as for a "Designed for iPad" app, since SimlessKit and apps branch on it |
 | An iOS process's malloc, in render hosts | `MallocSpaceEfficient=1`. A Mac process keeps freed pages, and without it a render host grew ~20 MB more over a few dozen renders. It costs CPU-bound code ~4%, so test hosts, which are short-lived and CPU-bound, run without it |
 
-On a machine shared by many projects, `"isolate": true` (or `SIMLESS_ISOLATE=1`) gives each native host a sandbox of its own. SimlessRuntime applies it in its constructor, before any of the app's code runs (`sandbox_init_with_parameters`, the mechanism behind `sandbox-exec`, which needs no entitlement): writes only into the slot, reads in the user's home only of the slot, the worktree, its build folder and local packages, and no connections to other hosts' ports. A host that can't be isolated exits instead of running unisolated.
+Each host has a sandbox of its own, and nothing turns that off. simless asks the kernel about each host after its start, and stops one that isn't in it. SimlessRuntime applies it in its constructor, before any of the app's code runs (`sandbox_init_with_parameters`, the mechanism behind `sandbox-exec`, which needs no entitlement):
+
+- It writes only into the slot's home and its Unix socket (`host.sock`). The app and the runtime in the slot, and the rest of the disk, are read-only. simless opens the host's log before the host starts, so the log needs no rule.
+- In the user's home it reads only the slot, the worktree, its build folder and local packages. `/tmp` and the user's temporary folder are closed too.
+- It saves preferences only under the slot's id. cfprefsd writes them for the app, so a rule for files doesn't stop it.
+- It connects only to the slot's own port and socket. That leaves out DNS, Docker's socket and the ssh agent, which are Unix sockets.
+- It can't look up services that would act for it outside the sandbox: background downloads, WebKit, iCloud, push and the pasteboard. It can't open programs, send Apple events or start launchd jobs.
+- It can signal only itself, its children and processes in the same sandbox, so it can't stop other programs. A UI test runner still stops the hosts it started.
+- It can't register an app with LaunchServices, and it can read the path of the folders above the slot. Without that path, LaunchServices stored a record that stopped every Mac Catalyst app on the Mac (`LaunchGuard.swift`).
+
+The profile is one file, `Runtime/IsolationProfile.swift`. simless compiles it too, through a link in `Sources/simless`, because a UI test runner gets the same profile, plus the run's artifacts. A UI host starts inside its runner's sandbox, and macOS refuses a second one. So the host asks the kernel for a service name that only its own slot's profile denies, and exits when the answer is wrong. A host that can't be isolated exits instead of running unisolated.
 
 Wiping a slot's data is then a folder delete plus clearing the slot's preferences domains through CFPreferences, so nothing has to launch for it, and live reload copies the patch into the host's tmp itself: an unsandboxed process's files aren't quarantined, so SimlessAgent isn't needed.
 
@@ -94,7 +106,7 @@ SimlessRuntime, which every host loads before the app's own code, also takes the
 
 `render` hosts the fixture in a `UIHostingController`:
 - the canvas is sized to the requested device, in light or dark mode.
-- phone canvases get compact width and, on the Mac, the device's safe-area insets. iPad canvases get regular width. The traits the view actually saw are returned with every render. The idiom stays `.pad` on the Mac unless the render asks for `.phone` (`--idiom phone`), because SwiftUI's `Stepper` crashes under it. When a render takes the host down, the CLI reads the macOS crash report for the slot (`~/Library/Logs/DiagnosticReports`), reports the exception and first frames in the app or SwiftUI, relaunches the host and carries on. It looks for the report for 4 s. Then a trap or the crash handler's frames in the host's log answer, and without those it keeps looking up to 20 s after the first look (`SIMLESS_CRASH_REPORT_WAIT` raises it), because macOS can write the report late (52 s in one run). A host that exits without crashing gets no report, and nothing tells the two apart sooner. It takes the newest report whose `captureTime` is after the render started. Under `.phone` it first retries the screen with `.pad`. Under `.phone`, SimlessRuntime makes `UIDevice.current.userInterfaceIdiom` report `.phone` while the render's hosting controller is the window's root (Runtime/Idiom.swift).
+- phone canvases get compact width and, on the Mac, the device's safe-area insets. iPad canvases get regular width. The traits the view actually saw are returned with every render. Phone canvases also get the phone idiom, except in an app for iPad only, with `--idiom pad`, or on a screen that shows a `Stepper`, which crashes SwiftUI on the Mac under it. When a render takes the host down, the CLI reads the macOS crash report for the slot (`~/Library/Logs/DiagnosticReports`), reports the exception and first frames in the app or SwiftUI, relaunches the host and carries on. It looks for the report for 4 s. Then a trap or the crash handler's frames in the host's log answer, and without those it keeps looking up to 20 s after the first look (`SIMLESS_CRASH_REPORT_WAIT` raises it), because macOS can write the report late (52 s in one run). A host that exits without crashing gets no report, and nothing tells the two apart sooner. It takes the newest report whose `captureTime` is after the render started. Under `.phone` it first retries the screen with `.pad`. Under `.phone`, SimlessRuntime makes `UIDevice.current.userInterfaceIdiom` report `.phone` while the render's hosting controller is the window's root (Runtime/Idiom.swift).
 - `--text-size` sets `preferredContentSizeCategory` and `dynamicTypeSize`. Layout follows them, and text scales too, because SimlessRuntime makes CoreText use iOS's text-style sizes (see [findings.md](findings.md)).
 - `--locale` relaunches the host with `-AppleLanguages` and `-AppleLocale`, since the language is process-wide (string lookup, formatters, layout direction).
 - `displayScale` is pinned to 2, because the hidden window lands on an arbitrary display.
@@ -229,7 +241,7 @@ Hosts and the agent are already long-lived processes, so the CLI coordinates wit
 See [How far to trust results](../README.md#how-far-to-trust-results) for what a pass and a failure mean, the known ways a pass can be wrong (hot reload with nested views, device traits, safe areas, Dynamic Type), and how unit tests can differ. In brief:
 
 - **Hot reload replaces only the edited types.** It also patches the views on the way from the rendered fixtures to the edit. Other fixtures that reach the edit run the previously built code until the next full build, and are reported as stale.
-- **Traits aren't an iPhone's.** It's an iOS app on a Mac: the idiom is `.pad` unless `--idiom phone` is passed (then the trait collection and `UIDevice.current.userInterfaceIdiom` both report `.phone`). simless sets phone size classes and safe areas itself, and its runtime makes text scale with Dynamic Type.
+- **Traits aren't an iPhone's.** It's an iOS app on a Mac: the idiom is the Mac's `.pad` until a render on a phone canvas asks for `.phone` (then the trait collection and `UIDevice.current.userInterfaceIdiom` both report it). simless sets phone size classes and safe areas itself, and its runtime makes text scale with Dynamic Type.
 - **No capabilities.** Slots run without app capabilities. App-group containers are private folders.
 - **Not covered:** system UI that UI tests don't emulate (HealthKit and StoreKit sheets, photo and file pickers, the Home Screen), features that need a permission (it's denied), the watch app, and pixel-exact rendering.
 - **The Mac's Swift runtime:** tests run against the Mac's system libraries, not the simulator's. Plain CPU work runs at the simulator's speed, but unoptimized generic code can be slower.

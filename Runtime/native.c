@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 // Interposers for native hosts (SIMLESS_NATIVE=1): the app runs outside the
 // app sandbox, so what the sandbox scoped to the app is scoped here instead.
@@ -63,6 +64,10 @@ __attribute__((used)) static const simless_native_interpose_t simless_native_int
 // Isolation (Runtime/Isolation.swift builds the profile): the call itself is
 // made from C, with C's calling convention.
 extern int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[], char **errorbuf);
+
+// Fork: tells Isolation.swift that the test runner's sandbox already holds.
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
+int simless_is_sandboxed(void) { return sandbox_check(getpid(), NULL, 0); }
 
 int simless_sandbox_apply(const char *profile, char **error) {
     const char *none[] = { NULL };

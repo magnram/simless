@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -408,15 +409,21 @@ enum Patch {
     private static func liveNative(dylib: String, slot: SlotRecord) throws -> String? {
         guard let tmp = slot.stats()?["tmp"] as? String else { return "host not running" }
         let name = (dylib as NSString).lastPathComponent
-        let placed = "\(tmp)/\(name)"
-        guard placed.hasPrefix(Native.home(slot) + "/") || URL(fileURLWithPath: placed).standardizedFileURL.path.hasPrefix(Native.home(slot) + "/") else {
+        guard let folder = hostFolder(tmp, slot: slot) else {
             // An app without SimlessRuntime's tmp redirect: never write into the user's shared tmp.
             return "host tmp \(tmp) is outside the slot"
         }
-        try? FileManager.default.removeItem(atPath: placed)
-        try FileManager.default.copyItem(atPath: dylib, toPath: placed)
+        try folder.place(dylib, as: name)
         let r = try slot.client().call(["cmd": "load", "file": name])
         guard r["ok"] as? Bool == true else { throw SimlessError("host failed to load patch: \(r["error"] ?? "?")") }
+        return nil
+    }
+
+    /// Fork: the folder a host names, when it is in the slot's home and no link leads out of there.
+    static func hostFolder(_ path: String, slot: SlotRecord) -> SharedFolder? {
+        let path = URL(fileURLWithPath: path).standardizedFileURL.path
+        for dir in [slot.dir, URL(fileURLWithPath: slot.dir).standardizedFileURL.path, URL(fileURLWithPath: slot.dir).resolvingSymlinksInPath().path]
+        where path.hasPrefix(dir + "/home/") { return try? SharedFolder(slot.dir, String(path.dropFirst(dir.count + 1))) }
         return nil
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 import UIKit
@@ -72,7 +73,12 @@ enum UIAutomation {
             let settled = Idle.wait(timeout: req["timeout"] as? Double ?? 2)
             return ["ok": true, "settled": settled, "busy": settled ? "" : Idle.lastBusy]
         case "ui.tap":
-            let p = point(req)
+            var p = point(req)
+            // The screen can change between the snapshot and the touch: where the element is now counts.
+            if req["reach"] as? Bool == true, let target = Snapshotter.object(req), Snapshotter.view(of: target) != nil {
+                guard let now = Snapshotter.hitPoint(target) else { return ["ok": false, "moved": true, "error": "not hittable any more"] }
+                if hypot(now.x - p.x, now.y - p.y) > 1 { p = now }
+            }
             let count = req["count"] as? Int ?? 1
             let duration = req["duration"] as? Double ?? 0.02
             // SwiftUI's gestures don't take synthesized touches on the Mac, so a
@@ -83,9 +89,12 @@ enum UIAutomation {
                 b.press()
                 return ["ok": true, "how": "alert"]
             }
+            if !NativeAlerts.pending.isEmpty { return ["ok": true, "how": "nothing: an alert is open"] }
             if Menus.open != nil, Menus.tap(at: p, ref: Snapshotter.object(req)) { return ["ok": true, "how": "menu"] }
             if ShareSheet.tap(at: p, ref: Snapshotter.object(req)) { return ["ok": true, "how": "shareSheet"] }
-            if let b = Snapshotter.object(req) as? DatePickers.Button { DatePickers.tap(b); return ["ok": true, "how": "datePicker"] }
+            if ShareSheet.presented() != nil { return ["ok": true, "how": "nothing: the share sheet is open"] }
+            if Overlay.isKeyboard(p) { return ["ok": false, "error": "the keyboard is over that point, and simless's keyboard has no keys"] }
+            if let b = Snapshotter.object(req) as? DatePickers.Button, Snapshotter.isEnabled(b) { DatePickers.tap(b); return ["ok": true, "how": "datePicker"] }
             if DatePickers.tapOutside(at: p) { return ["ok": true, "how": "closeDatePicker"] }
             // A long press opens the context menu under the finger.
             if duration >= 0.4, Menus.openEditMenu(at: p) { return ["ok": true, "how": "editMenu"] }
@@ -95,10 +104,16 @@ enum UIAutomation {
                Menus.openButtonMenu(target, at: p) {
                 return ["ok": true, "how": "buttonMenu"]
             }
+            // A control that is turned off takes the touch and does nothing. VoiceOver's
+            // actions, which stand in for a touch below, would work it all the same.
+            if let target = Snapshotter.object(req) ?? Snapshotter.element(at: p), !Snapshotter.isEnabled(target) {
+                return ["ok": true, "how": "nothing: it's disabled"]
+            }
             // A stepper's Increment and Decrement: the Mac's stepper doesn't take
             // touches, so the tap does what VoiceOver's increment would.
             if count == 1, let part = Snapshotter.object(req),
                let stepper = Snapshotter.parentObject(req, type: .stepper) ?? Input.stepper(containing: part, at: p) {
+                guard Snapshotter.isEnabled(stepper) else { return ["ok": true, "how": "nothing: it's disabled"] }
                 let id = (part.value(forKey: "accessibilityIdentifier") as? String ?? "") + (part.accessibilityLabel ?? "")
                 let increment = id.hasSuffix("Increment") || (!id.hasSuffix("Decrement") && p.x > stepper.accessibilityFrame.midX)
                 let before = stepper.accessibilityValue
@@ -191,11 +206,14 @@ enum UIAutomation {
             return ["ok": true, "how": how]
         case "ui.drag":
             let from = req["from"] as? [Double] ?? [0, 0], to = req["to"] as? [Double] ?? [0, 0]
+            if let taken = takenByOverlay(CGPoint(x: from[0], y: from[1])) { return ["ok": true, "how": taken] }
             let e = Input.drag(from: CGPoint(x: from[0], y: from[1]), to: CGPoint(x: to[0], y: to[1]),
                                press: req["press"] as? Double ?? 0, velocity: req["velocity"] as? Double ?? 1000,
                                hold: req["hold"] as? Double ?? 0)
             return ["ok": e == nil, "error": e as Any]
         case "ui.swipe":
+            // The share sheet and open wheels handle their own (Input.swipe, DatePickers).
+            if ShareSheet.presented() == nil, let taken = takenByOverlay(point(req)) { return ["ok": true, "how": taken] }
             let e = Input.swipe(center: point(req), dx: req["dx"] as? Double ?? 0, dy: req["dy"] as? Double ?? 0,
                                 size: CGSize(width: req["width"] as? Double ?? 0, height: req["height"] as? Double ?? 0),
                                 velocity: req["velocity"] as? Double ?? 1200)
@@ -217,6 +235,7 @@ enum UIAutomation {
             return ["ok": e == nil, "error": e as Any]
         case "ui.slider":
             guard let obj = Snapshotter.object(req), let slider = Snapshotter.view(of: obj) as? UISlider else { return ["ok": false, "error": "not a slider"] }
+            guard slider.isEnabled else { return ["ok": true, "how": "nothing: it's disabled"] }
             let pos = Float(req["position"] as? Double ?? 0)
             slider.setValue(slider.minimumValue + (slider.maximumValue - slider.minimumValue) * pos, animated: false)
             slider.sendActions(for: .valueChanged)
@@ -252,6 +271,14 @@ enum UIAutomation {
         default:
             return ["ok": false, "error": "unknown \(cmd)"]
         }
+    }
+
+    /// A finger moving over an alert or the keyboard moves nothing behind it, and one outside a menu or open wheels closes them.
+    private static func takenByOverlay(_ p: CGPoint) -> String? {
+        if !NativeAlerts.pending.isEmpty { return "nothing: an alert is open" }
+        if Menus.open != nil { Menus.close(); return "closed the menu" }
+        if DatePickers.tapOutside(at: p) { return "closeDatePicker" }
+        return Overlay.isKeyboard(p) ? "nothing: the keyboard is there" : nil
     }
 
     private static func point(_ req: [String: Any]) -> CGPoint {
@@ -472,7 +499,7 @@ enum Snapshotter {
         var seen = Set<ObjectIdentifier>()
         func visit(_ obj: NSObject, _ depth: Int) {
             guard depth < 150, seen.insert(ObjectIdentifier(obj)).inserted else { return }
-            if let v = obj as? UIView, v.isHidden || v.alpha < 0.01 { return }
+            if let v = obj as? UIView, v.isHidden || v.alpha < 0.01 || isGlassCopy(v) { return }
             // A compact date picker's button (see DatePickers).
             if let picker = obj as? UIDatePicker, DatePickers.isCompact(picker) {
                 let f = picker.accessibilityFrame.offsetBy(dx: -origin.x, dy: -origin.y)
@@ -494,6 +521,28 @@ enum Snapshotter {
         }
         for w in UIAutomation.appWindows.reversed() { visit(w, 0); if best != nil { break } }
         return best
+    }
+
+    /// Whether a touch works the element, as XCUITest's isEnabled reports it.
+    static func isEnabled(_ obj: NSObject) -> Bool {
+        if let b = obj as? DatePickers.Button { return b.picker?.isEnabled ?? false }
+        if let c = obj as? UIControl, !c.isEnabled { return false }
+        return !obj.accessibilityTraits.contains(.notEnabled)
+    }
+
+    /// UIKit's glass tab bar holds every tab twice, one of them only for the selected look.
+    /// An iPhone lists each tab once (seen in a simulator on iOS 27.3), and touches go to the other one.
+    private static func isGlassCopy(_ v: UIView) -> Bool {
+        [v, v.superview].contains { cur in
+            guard let cur, NSStringFromClass(type(of: cur)).hasSuffix("SelectedContentView") else { return false }
+            return sequence(first: cur, next: { $0.superview }).contains { $0 is UITabBar }
+        }
+    }
+
+    /// Where a finger reaches the element right now, if it does.
+    static func hitPoint(_ obj: NSObject) -> CGPoint? {
+        let origin = UIAutomation.appWindows.first?.accessibilityFrame.origin ?? .zero
+        return Hit.point(obj, frame: obj.accessibilityFrame.offsetBy(dx: -origin.x, dy: -origin.y), window: UIAutomation.keyWindow?.bounds ?? .zero)
     }
 
     /// The UIView an element lives in (itself, or its nearest container view).
@@ -583,11 +632,12 @@ enum Snapshotter {
             }
             if let tv = obj as? UITextView { n["value"] = tv.text ?? ""; n["focused"] = tv.isFirstResponder }
             if let sw = obj as? UISwitch { n["value"] = sw.isOn ? "1" : "0" }
-            var enabled = !traits.contains(.notEnabled)
-            if let c = obj as? UIControl { enabled = enabled && c.isEnabled }
-            n["enabled"] = enabled
+            n["enabled"] = Snapshotter.isEnabled(obj)
             n["selected"] = traits.contains(.selected) || ((obj as? UIControl)?.isSelected ?? false)
-            n["hittable"] = Hit.isHittable(obj, frame: f, window: windowBounds)
+            let hit = Hit.point(obj, frame: f, window: windowBounds)
+            n["hittable"] = hit != nil
+            // Where a finger reaches it, when that isn't its middle.
+            if let hit, hit != CGPoint(x: f.midX, y: f.midY) { n["hit"] = [Double(hit.x), Double(hit.y)] }
             if automationDepth > 0 { n["automationOnly"] = true }
             let layer = layerOf(obj)
             if layer > 0 { n["layer"] = layer }
@@ -599,7 +649,9 @@ enum Snapshotter {
         var seen = Set<ObjectIdentifier>()
         func visit(_ obj: NSObject, parent: Int, depth: Int) {
             guard depth < 150, seen.insert(ObjectIdentifier(obj)).inserted else { return }
-            if let v = obj as? UIView, v.isHidden || v.alpha < 0.01 { return }
+            if let v = obj as? UIView, v.isHidden || v.alpha < 0.01 || isGlassCopy(v) { return }
+            // Fork: the options of a closed picker have no size, and an iPhone does not list them.
+            if automationDepth > 0, obj.accessibilityFrame.isEmpty, elementType(obj) == .button { return }
             // A compact date picker shows as on an iPhone: buttons with the date or time.
             if let picker = obj as? UIDatePicker, DatePickers.isCompact(picker) {
                 let me = add(picker, type: .datePicker, parent: parent)
@@ -614,7 +666,7 @@ enum Snapshotter {
                     nodes[n]["label"] = picker.accessibilityLabel.flatMap { $0.isEmpty ? nil : $0 } ?? (b.part == .time ? "Time Picker" : "Date Picker")
                     nodes[n]["value"] = DatePickers.text(b)
                     nodes[n]["enabled"] = picker.isEnabled
-                    nodes[n]["hittable"] = true
+                    nodes[n]["hittable"] = Hit.point(picker, frame: bf, window: windowBounds) != nil
                 }
                 return
             }
@@ -797,25 +849,52 @@ enum Snapshotter {
     }
 }
 
-/// XCUITest's hittability: the element's hit point is on screen, inside the
+/// XCUITest's hittability: a point of the element is on screen, inside the
 /// visible part of its scroll views, and nothing else takes the touch there.
+/// That's the element's middle or, when that is out of sight, the middle of the
+/// part that shows.
 enum Hit {
-    static func isHittable(_ obj: NSObject, frame: CGRect, window: CGRect) -> Bool {
-        guard frame.width > 0, frame.height > 0 else { return false }
-        let p = CGPoint(x: frame.midX, y: frame.midY)
-        guard window.contains(p) else { return false }
-        guard let view = Snapshotter.view(of: obj), let w = view.window else { return false }
+    static func point(_ obj: NSObject, frame: CGRect, window: CGRect) -> CGPoint? {
+        guard frame.width > 0, frame.height > 0, let view = Snapshotter.view(of: obj), let w = view.window else { return nil }
+        var visible = frame.intersection(window)
         // Inside every enclosing scroll view's visible rect.
         var s: UIView? = view
         while let cur = s {
-            if let sv = cur as? UIScrollView, sv !== view {
-                let visible = sv.convert(sv.bounds, to: w)
-                if !visible.contains(p) { return false }
-            }
+            if let sv = cur as? UIScrollView, sv !== view { visible = visible.intersection(sv.convert(sv.bounds, to: w)) }
             s = cur.superview
         }
+        // Fork: the keyboard covers what is behind it.
+        if Keyboard.visible, !Keyboard.contains(obj) {
+            let k = Keyboard.frame()
+            if visible.maxY > k.minY { visible.size.height = max(0, k.minY - visible.minY) }
+        }
+        guard !visible.isNull, visible.width > 0, visible.height > 0 else { return nil }
+        let middle = CGPoint(x: frame.midX, y: frame.midY)
+        return [middle, CGPoint(x: visible.midX, y: visible.midY)].first { visible.contains($0) && takesTouch(view, in: w, at: $0) }
+    }
+
+    private static func takesTouch(_ view: UIView, in w: UIWindow, at p: CGPoint) -> Bool {
+        if Overlay.covers(p) { return false }
+        // A window above this one that takes the touch.
+        if let i = UIAutomation.appWindows.firstIndex(where: { $0 === w }),
+           UIAutomation.appWindows[(i + 1)...].contains(where: { $0.hitTest($0.convert(p, from: nil), with: nil) != nil }) { return false }
         guard let hit = w.hitTest(p, with: nil) else { return false }
         return hit === view || hit.isDescendant(of: view) || view.isDescendant(of: hit)
+    }
+}
+
+/// What simless shows itself because the Mac would use AppKit: alerts, menus, a date picker's wheels, the share sheet.
+/// They aren't in the app's windows, so what is behind them has to be kept from touches here.
+enum Overlay {
+    /// Whether one of them takes a touch at `p` that isn't meant for it. As on an
+    /// iPhone, an alert, a menu and open wheels take every touch on the screen.
+    static func covers(_ p: CGPoint) -> Bool {
+        !NativeAlerts.pending.isEmpty || Menus.open != nil || DatePickers.open != nil || ShareSheet.presented() != nil
+    }
+
+    /// The keyboard's keys, which simless doesn't have.
+    static func isKeyboard(_ p: CGPoint) -> Bool {
+        Keyboard.visible && Keyboard.frame().contains(p) && Keyboard.accessoryWindow(at: p) == nil
     }
 }
 
@@ -1129,13 +1208,33 @@ enum Scrolling {
         var s: UIView? = view
         while let cur = s {
             if let sv = cur as? UIScrollView, sv !== view {
-                let r = sv.convert(inWindow, from: window).insetBy(dx: 0, dy: -20)
-                sv.scrollRectToVisible(r, animated: false)
+                reveal(sv.convert(inWindow, from: window).insetBy(dx: 0, dy: -20), in: sv)
             }
             s = cur.superview
         }
         window.layoutIfNeeded()
         StrictClock.run(0.05)
+    }
+
+    /// Scrolls no further than a finger could, to where no bar lies over `r`
+    /// (UIKit's scrollRectToVisible stops as soon as it's behind the tab bar).
+    private static func reveal(_ r: CGRect, in sv: UIScrollView) {
+        let a = sv.adjustedContentInset
+        // The bars, from every view around it: SwiftUI's scroll view has no insets of its own.
+        var clear = sv.bounds.inset(by: a)
+        for v in sequence(first: sv as UIView, next: { $0.superview }) where v.safeAreaInsets != .zero {
+            let c = clear.intersection(v.convert(v.bounds.inset(by: v.safeAreaInsets), to: sv))
+            if !c.isEmpty { clear = c }
+        }
+        func shift(_ lo: CGFloat, _ hi: CGFloat, _ from: CGFloat, _ to: CGFloat) -> CGFloat {
+            lo < from || hi - lo > to - from ? lo - from : max(0, hi - to)
+        }
+        var o = sv.contentOffset
+        o.x += shift(r.minX, r.maxX, clear.minX, clear.maxX)
+        o.y += shift(r.minY, r.maxY, clear.minY, clear.maxY)
+        o.x = max(-a.left, min(o.x, sv.contentSize.width + a.right - sv.bounds.width))
+        o.y = max(-a.top, min(o.y, sv.contentSize.height + a.bottom - sv.bounds.height))
+        if o != sv.contentOffset { sv.setContentOffset(o, animated: false) }
     }
 }
 
@@ -1144,6 +1243,7 @@ enum Pickers {
         var v: UIView? = Snapshotter.view(of: obj)
         while let cur = v, !(cur is UIPickerView) { v = cur.superview }
         guard let picker = v as? UIPickerView, let ds = picker.dataSource else { return "not a picker wheel" }
+        guard picker.isUserInteractionEnabled, Snapshotter.isEnabled(obj) else { return "the picker is disabled" }
         // Which wheel: the column containing the element.
         let elementFrame = obj.accessibilityFrame
         var component = 0
@@ -1213,6 +1313,7 @@ enum Keyboard {
     static var visible = false
     static var accessoryView: UIView?
     static var accessoryWindow: UIWindow?
+    private static weak var raisedSheet: UIViewController?
 
     static func isEmulatedKeyboard(_ w: UIWindow) -> Bool { w === accessoryWindow }
 
@@ -1260,11 +1361,29 @@ enum Keyboard {
         if !wasVisible { NotificationCenter.default.post(name: UIResponder.keyboardDidShowNotification, object: nil, userInfo: info) }
         NotificationCenter.default.post(name: UIResponder.keyboardDidChangeFrameNotification, object: nil, userInfo: info)
         // Keep the content above the keyboard, as the keyboard layout guide would.
-        if let root = UIAutomation.keyWindow?.rootViewController {
-            let base = root.view.safeAreaInsets.bottom - root.additionalSafeAreaInsets.bottom
-            root.additionalSafeAreaInsets.bottom = max(0, height - base)
+        if var top = UIAutomation.keyWindow?.rootViewController {
+            // Fork: the field can be in a sheet, which gets no insets from the root.
+            while let sheet = top.presentedViewController { top = sheet }
+            tellSheet(top, f)
+            // A sheet doesn't always reach the bottom of the screen: only what the keyboard covers of it counts.
+            let bottom = top === UIAutomation.keyWindow?.rootViewController ? f.maxY : top.view.convert(top.view.bounds, to: nil).maxY
+            let base = top.view.safeAreaInsets.bottom - top.additionalSafeAreaInsets.bottom
+            top.additionalSafeAreaInsets.bottom = max(0, bottom - f.minY - base)
+            if top !== UIAutomation.keyWindow?.rootViewController { raisedSheet = top }
         }
         showAccessory(for: input)
+    }
+
+    /// Lets UIKit lay a sheet out for the keyboard (nil: there is none): on an iPhone a low sheet moves up above it.
+    /// The sheet asks UIKit's own keyboard for the frame, which the Mac doesn't show.
+    private static func tellSheet(_ presented: UIViewController, _ frame: CGRect?) {
+        let getLayout = NSSelectorFromString("_layoutInfo"), setFrame = NSSelectorFromString("_setKeyboardFrame:")
+        guard let sheet = presented.presentationController as? UISheetPresentationController, sheet.responds(to: getLayout),
+              let layout = sheet.value(forKey: "_layoutInfo") as? NSObject, layout.responds(to: setFrame) else { return }
+        typealias SetRect = @convention(c) (NSObject, Selector, CGRect) -> Void
+        unsafeBitCast(layout.method(for: setFrame), to: SetRect.self)(layout, setFrame, frame ?? .null)
+        sheet.containerView?.setNeedsLayout()
+        sheet.containerView?.layoutIfNeeded()
     }
 
     private static func showAccessory(for input: UIView?) {
@@ -1358,6 +1477,9 @@ enum Keyboard {
             NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil, userInfo: info)
             NotificationCenter.default.post(name: UIResponder.keyboardDidHideNotification, object: nil, userInfo: info)
             if let root = UIAutomation.keyWindow?.rootViewController { root.additionalSafeAreaInsets.bottom = 0 }
+            if let raisedSheet { tellSheet(raisedSheet, nil) }
+            raisedSheet?.additionalSafeAreaInsets.bottom = 0
+            raisedSheet = nil
             Session.applyCanvas()
             accessoryWindow?.isHidden = true
             accessoryWindow = nil
@@ -1373,13 +1495,26 @@ enum Keyboard {
     }
 
     /// Types into whatever has keyboard focus: "\n" is the return key, U+0008 delete.
+    /// Fork: the keyboard asks a text field's delegate before each key, insertText and deleteBackward do not.
+    private static func delegateAllows(_ key: String, in responder: UIKeyInput) -> Bool {
+        guard let field = responder as? UITextField, let delegate = field.delegate, let selected = field.selectedTextRange else { return true }
+        var range = NSRange(location: field.offset(from: field.beginningOfDocument, to: selected.start),
+                            length: field.offset(from: selected.start, to: selected.end))
+        if key.isEmpty, range.length == 0 {
+            if range.location == 0 { return true }
+            range = ((field.text ?? "") as NSString).rangeOfComposedCharacterSequence(at: range.location - 1)
+        }
+        if #available(iOS 26.0, *), let allowed = delegate.textField?(field, shouldChangeCharactersInRanges: [NSValue(range: range)], replacementString: key) { return allowed }
+        return delegate.textField?(field, shouldChangeCharactersIn: range, replacementString: key) ?? true
+    }
+
     static func type(_ text: String) -> String? {
         guard let r = firstResponder() as? UIKeyInput else { return "no element has keyboard focus" }
         for ch in text {
             switch ch {
-            case "\u{8}": r.deleteBackward()
+            case "\u{8}": if delegateAllows("", in: r) { r.deleteBackward() }
             case "\n", "\r": r.insertText("\n")
-            default: r.insertText(String(ch))
+            default: if delegateAllows(String(ch), in: r) { r.insertText(String(ch)) }
             }
             StrictClock.run(0.005)
         }

@@ -1,3 +1,5 @@
+<!-- Changed in a modified version of abacusai/simless, see NOTICE. -->
+
 # How simless renders compare to the iOS Simulator
 
 The [demo app](../Examples/SimlessDemo) has seven screens built from common SwiftUI patterns. Each one was rendered twice, in light and dark mode:
@@ -8,6 +10,8 @@ The [demo app](../Examples/SimlessDemo) has seven screens built from common Swif
 `simless calibrate` then compared the two accessibility trees element by element.
 
 **8 of 14 renders match** within 2 pt. The other six show three real differences, all listed below with the images. The [full report](fidelity/report.md) has every pair and every difference.
+
+> These pictures and numbers are from before simless got an iPhone's text metrics, colors, 3x pictures and status bar (`Runtime/Look.swift`, `Runtime/fonts.c`), and before the phone idiom became the default. Run the steps under [Reproducing this page](#reproducing-this-page) for new ones. [compare/pictures](../compare/pictures/compare.swift) puts a number on a pair of pictures.
 
 ## Summary
 

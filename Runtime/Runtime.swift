@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 // SimlessRuntime: loaded into every simless host with DYLD_INSERT_LIBRARIES.
 // It needs nothing from the app (no SimlessKit changes), so new simless
@@ -15,7 +16,8 @@
 // - The render server for an app without SimlessKit: Templates/SimlessKit.swift,
 //   built into the runtime with SIMLESS_RUNTIME, started on SIMLESS_RENDER_SERVER=1.
 //
-// Protocol: newline-delimited JSON on 127.0.0.1:$SIMLESS_RUNTIME_PORT.
+// Protocol: newline-delimited JSON on the Unix socket $SIMLESS_RUNTIME_SOCKET (native
+// hosts) and on 127.0.0.1:$SIMLESS_RUNTIME_PORT.
 
 import Foundation
 import Darwin
@@ -85,7 +87,7 @@ public func simlessRuntimeStart() {
         appNapOff = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "simless host")
         // Names the test on a crash, for when macOS writes no crash report.
         simless_install_crash_handler()
-        Server.start(port: port)
+        Server.start(port: port, socketPath: env["SIMLESS_RUNTIME_SOCKET"])
     }
 }
 
@@ -229,29 +231,10 @@ enum BundleIDs {
 
 /// One thread per connection; work that touches UIKit or XCTest hops to the main thread.
 enum Server {
-    static func start(port: UInt16) {
-        guard var fd = listenSocket(port) else { runtimeLog("port \(port) unavailable"); return }
-        Thread.detachNewThread {
-            while true {
-                let c = accept(fd, nil, nil)
-                if c >= 0 { let conn = highNumbered(c); Thread.detachNewThread { Connection(fd: conn).serve() }; continue }
-                if errno == EINTR { continue }
-                runtimeLog("listener on \(port) lost (\(String(cString: strerror(errno)))); listening again")
-                // An app launched directly (a native host) closes, while it starts,
-                // descriptors it didn't open, this listener's among them: listen
-                // again. Its number may be another file's by now, so it's closed
-                // only while it's still this socket.
-                if isListener(fd, port: port) { close(fd) }
-                var again: Int32?
-                for _ in 0..<100 {
-                    again = listenSocket(port)
-                    if again != nil { break }
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-                guard let again else { runtimeLog("port \(port) unavailable"); return }
-                fd = again
-            }
-        }
+    /// Listens on `socketPath`, a Unix socket in the slot, or without one on 127.0.0.1:`port`.
+    static func start(port: UInt16, socketPath: String?) {
+        if let socketPath { serve("socket \(socketPath)") { listenSocket(path: socketPath) } }
+        serve("port \(port)") { listenSocket(port) }
         // A host nobody talks to exits, so a standby host never lingers.
         let idle = ProcessInfo.processInfo.environment["SIMLESS_IDLE"].flatMap(Double.init) ?? 1800
         Thread.detachNewThread {
@@ -263,6 +246,47 @@ enum Server {
                 if quiet { exit(0) }
             }
         }
+    }
+
+    private static func serve(_ name: String, listen: @escaping () -> Int32?) {
+        guard var fd = listen() else { runtimeLog("\(name) unavailable"); return }
+        Thread.detachNewThread {
+            while true {
+                let c = accept(fd, nil, nil)
+                if c >= 0 { Thread.detachNewThread { Connection(fd: c).serve() }; continue }
+                if errno == EINTR { continue }
+                runtimeLog("listener on \(name) lost (\(String(cString: strerror(errno)))); listening again")
+                // While a native host registers, RunningBoard takes it for suspended for a moment, and macOS makes its internet
+                // sockets defunct: `accept` fails with EBADF. It leaves Unix sockets alone.
+                close(fd)
+                var again: Int32?
+                for _ in 0..<100 {
+                    again = listen()
+                    if again != nil { break }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                guard let again else { runtimeLog("\(name) unavailable"); return }
+                fd = again
+            }
+        }
+    }
+
+    private static func listenSocket(path: String) -> Int32? {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        // Left by the slot's last host.
+        unlink(path)
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 16) == 0 else { close(fd); return nil }
+        return fd
     }
 
     private static func listenSocket(_ port: UInt16) -> Int32? {
@@ -278,31 +302,8 @@ enum Server {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
         guard bound == 0, listen(fd, 16) == 0 else { close(fd); return nil }
-        return highNumbered(fd)
-    }
-
-    /// Moves a descriptor to a number above the ones that get reused. While an
-    /// app started directly (a native host) launches, something closes a
-    /// descriptor number a second time after it was given out again: a socket
-    /// that got that number died with EBADF. Numbers this high are never handed out by then.
-    static func highNumbered(_ fd: Int32) -> Int32 {
-        let high = fcntl(fd, F_DUPFD_CLOEXEC, 1000)
-        guard high >= 0 else { return fd }
-        close(fd)
-        return high
-    }
-
-    /// Whether `fd` is a listening socket on `port`.
-    private static func isListener(_ fd: Int32, port: UInt16) -> Bool {
-        var accepting: Int32 = 0
-        var len = socklen_t(MemoryLayout<Int32>.size)
-        guard getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &len) == 0, accepting != 0 else { return false }
-        var addr = sockaddr_in()
-        var alen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let ok = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &alen) }
-        }
-        return ok == 0 && UInt16(bigEndian: addr.sin_port) == port
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        return fd
     }
 
     static let activity = NSLock()
@@ -316,7 +317,12 @@ enum Server {
 final class Connection {
     let fd: Int32
     private let lock = NSLock()
-    init(fd: Int32) { self.fd = fd }
+    init(fd: Int32) {
+        self.fd = fd
+        // Writing to a client that went away fails; without this it also ends the host (SIGPIPE).
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    }
 
     /// Writes one JSON line; safe from any thread.
     static func finite(_ value: Any) -> Any {
@@ -504,8 +510,9 @@ enum UnitCanvas {
             let original = unsafeBitCast(method_getImplementation(m), to: Setter.self)
             let block: @convention(block) (UIWindow, CGRect) -> Void = { w, frame in
                 original(w, setFrame, frame)
-                guard !applying, frame.size != .zero, frame.size != CGSize(width: width, height: height),
-                      frame.size != w.windowScene?.coordinateSpace.bounds.size, frame.size != UIScreen.main.bounds.size else { return }
+                // UIKit sizes a new window before it has its scene, so any scene's size counts as UIKit's.
+                guard !applying, frame.size != .zero, frame.size != CGSize(width: width, height: height), frame.size != UIScreen.main.bounds.size,
+                      !UIApplication.shared.connectedScenes.contains(where: { ($0 as? UIWindowScene)?.coordinateSpace.bounds.size == frame.size }) else { return }
                 objc_setAssociatedObject(w, &explicitKey, NSValue(cgRect: frame), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             }
             method_setImplementation(m, imp_implementationWithBlock(block))

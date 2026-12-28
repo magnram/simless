@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 import UIKit
@@ -24,7 +25,9 @@ enum NativeAlerts {
     final class Button: NSObject {
         let pending: Pending, index: Int
         init(_ pending: Pending, _ index: Int) { self.pending = pending; self.index = index }
-        func press() { NativeAlerts.finish(pending, button: index) }
+        /// Whether the app lets the button be pressed (UIAlertAction.isEnabled).
+        var isEnabled: Bool { NativeAlerts.isEnabled(pending, index) }
+        func press() { if isEnabled { NativeAlerts.finish(pending, button: index) } }
     }
 
     static var pending: [Pending] = []
@@ -72,6 +75,11 @@ enum NativeAlerts {
         return nil
     }
 
+    static func isEnabled(_ p: Pending, _ index: Int) -> Bool {
+        let title = p.buttons.indices.contains(index) ? p.buttons[index] : ""
+        return controller(for: p)?.actions.first { $0.title == title }?.isEnabled ?? true
+    }
+
     private static func alertPresented() -> Bool {
         for w in UIAutomation.appWindows {
             var vc = w.rootViewController
@@ -111,7 +119,7 @@ enum NativeAlerts {
                 let given = action.flatMap { $0.responds(to: NSSelectorFromString("accessibilityIdentifier")) ? $0.value(forKey: "accessibilityIdentifier") as? String : nil }
                 let id = given.flatMap { $0.isEmpty ? nil : $0 } ?? title
                 out.append(["ref": addRef(Button(p, i)), "parent": alertIndex, "type": 9, "label": title, "id": id,
-                            "frame": [x, y + textHeight + Double(i) * 44, width, 44], "enabled": true, "hittable": true])
+                            "frame": [x, y + textHeight + Double(i) * 44, width, 44], "enabled": action?.isEnabled ?? true, "hittable": true])
             }
         }
         return out

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -25,11 +26,12 @@ func secs(_ since: Double) -> String { String(format: "%.1fs", now() - since) }
 enum Paths {
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
     /// Everything simless builds or caches. The agent only accepts patches from here.
-    static let cache = "\(home)/Library/Caches/simless"
+    /// Fork: tests of the state and of cleaning up point it at a made-up folder.
+    static var cache = "\(home)/Library/Caches/simless"
     static let support = "\(home)/Library/Application Support/Simless"
-    static let slots = "\(cache)/slots"
-    static let locks = "\(cache)/locks"
-    static let statePath = "\(cache)/state.json"
+    static var slots: String { "\(cache)/slots" }
+    static var locks: String { "\(cache)/locks" }
+    static var statePath: String { "\(cache)/state.json" }
     static let agentApp = "\(support)/SimlessAgent.app"
     static let agentSocket = "\(support)/agent.sock"
 
@@ -234,7 +236,8 @@ func withDefaultDerivedDataGuard<T>(projectNames: [String], _ body: () throws ->
     defer {
         for dir in (try? FileManager.default.contentsOfDirectory(atPath: dd)) ?? [] where !before.contains(dir) {
             if projectNames.contains(where: { dir.hasPrefix("\($0)-") }) {
-                try? FileManager.default.removeItem(atPath: "\(dd)/\(dir)")
+                // Fork: never delete here, another session may own this folder.
+                Log.info("left in the shared DerivedData: \(dd)/\(dir)")
             }
         }
     }
@@ -350,10 +353,33 @@ struct SlotRecord: Codable {
 struct GlobalState: Codable {
     var slots: [SlotRecord] = []
 
-    static func load() -> GlobalState {
-        guard let d = FileManager.default.contents(atPath: Paths.statePath),
-              let s = try? JSONDecoder().decode(GlobalState.self, from: d) else { return GlobalState() }
-        return s
+    /// Fork: a state that can't be read is an error, never an empty one: cleaning up removes every slot
+    /// the state doesn't name. A missing file is empty only on a Mac with no slots.
+    static func load() throws -> GlobalState {
+        let path = Paths.statePath
+        let data: Data
+        do { data = try Data(contentsOf: URL(fileURLWithPath: path)) } catch {
+            guard (error as? CocoaError)?.code == .fileReadNoSuchFile else {
+                throw SimlessError("can't read \(path), which says which slot is whose (\(error.localizedDescription)); simless deleted nothing")
+            }
+            let slots: [String]
+            do { slots = try FileManager.default.contentsOfDirectory(atPath: Paths.slots) } catch {
+                guard (error as? CocoaError)?.code == .fileReadNoSuchFile else {
+                    throw SimlessError("\(path) is missing and \(Paths.slots) can't be read (\(error.localizedDescription)); simless deleted nothing")
+                }
+                return GlobalState()
+            }
+            let left = slots.filter { !$0.hasPrefix(".") }
+            guard left.isEmpty else {
+                throw SimlessError("\(path), which says which slot is whose, is missing, but \(Paths.slots) has \(left.count) slot(s); simless deleted nothing. "
+                    + "Put the file back, or stop every simless command and move \(Paths.slots) away to start over")
+            }
+            return GlobalState()
+        }
+        do { return try JSONDecoder().decode(GlobalState.self, from: data) } catch {
+            throw SimlessError("\(path), which says which slot is whose, is damaged (\(data.count) bytes); simless deleted nothing. "
+                + "Put a good copy back, or stop every simless command and move \(path) and \(Paths.slots) away to start over")
+        }
     }
 
     func save() throws {
@@ -366,8 +392,17 @@ struct GlobalState: Codable {
     /// Returns this worktree's slot, assigning the lowest free slot number and an OS-picked port.
     /// A `kind` slot shares its render slot's number (app.simless1, app.simless1-test).
     static func slot(bundleBase: String, worktree: String, kind: String? = nil) throws -> SlotRecord {
+        while true {
+            let r = try assignedSlot(bundleBase: bundleBase, worktree: worktree, kind: kind)
+            // Fork: from here on no cleanup removes it; one that just did means another try.
+            try SlotLock.use(r.slotID)
+            if try load().slots.contains(where: { $0.slotID == r.slotID && $0.worktree == worktree }) { return r }
+        }
+    }
+
+    private static func assignedSlot(bundleBase: String, worktree: String, kind: String?) throws -> SlotRecord {
         try withLock("state") {
-            var s = load()
+            var s = try load()
             if let r = s.slots.first(where: { $0.bundleBase == bundleBase && $0.worktree == worktree && $0.kind == kind }) { return r }
             let usedN = Set(s.slots.filter { $0.bundleBase == bundleBase && $0.kind == kind }.map(\.n))
             let sibling = s.slots.first { $0.bundleBase == bundleBase && $0.worktree == worktree && $0.kind == nil }?.n
@@ -392,7 +427,7 @@ struct GlobalState: Codable {
     /// was stopped. The new port is saved too.
     static func withFreePort(_ record: SlotRecord) throws -> SlotRecord {
         try withLock("state") {
-            var s = load()
+            var s = try load()
             guard let i = s.slots.firstIndex(where: { $0.slotID == record.slotID }), !keepsPort(s.slots[i]) else { return record }
             s.slots[i].port = try freePort(avoiding: Set(s.slots.map(\.port)))
             try s.save()
@@ -404,7 +439,7 @@ struct GlobalState: Codable {
 
     static func update(_ record: SlotRecord) throws {
         try withLock("state") {
-            var s = load()
+            var s = try load()
             s.slots.removeAll { $0.slotID == record.slotID }
             s.slots.append(record)
             try s.save()
@@ -413,7 +448,7 @@ struct GlobalState: Codable {
 
     static func release(_ record: SlotRecord) throws {
         try withLock("state") {
-            var s = load()
+            var s = try load()
             s.slots.removeAll { $0.slotID == record.slotID }
             try s.save()
         }

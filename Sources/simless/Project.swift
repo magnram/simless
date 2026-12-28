@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 import CryptoKit
@@ -20,15 +21,15 @@ struct Config: Codable {
     var diskLimitGB: Double?      // everything simless keeps on this Mac (default 25; SIMLESS_DISK_LIMIT_GB wins)
     var packages: [String]?       // local Swift packages whose views hot reload can patch (relative to root)
     var team: String?             // signing team when the project sets no DEVELOPMENT_TEAM (e.g. a shared sample)
-    var idiom: String?            // "phone": phone canvases also get the phone idiom (default: the Mac's iPad idiom)
+    var idiom: String?            // "phone" or "pad": the idiom of phone canvases (default: phone, except in an iPad-only app)
     var checks: Checks?
     var hide: [String]?           // elements left out of trees and checks: "#id" or part of a label
     var tests: Tests?
     var calibrate: Calibration?
     var embeddedBundles: Bool?    // keep app extensions and the watch app in the slot (default true)
-    var mode: String?             // "native" (default): hosts run unsigned; "dfi": signed Designed-for-iPad installs
+    var mode: String?             // Fork: "native" (default) only; "dfi" is an error
     var settle: Double?           // default --settle: ms each render gives the screen's async work (default 0)
-    var isolate: Bool?            // native hosts get a sandbox of their own: write only their slot, read only their worktree
+    var isolate: Bool?            // Fork: always on; false is an error. Hosts write only their slot, read only their worktree
     var previews: Bool?           // fixtures from #Preview blocks and the App's root view (default true)
     var network: Network?
 
@@ -70,6 +71,8 @@ struct Workspace {
     let config: Config
 
     static let configName = ".simless.json"
+    /// Fork: the app's Debug configuration can be the staging one. SIMLESS_CONFIGURATION names another.
+    static let configuration = ProcessInfo.processInfo.environment["SIMLESS_CONFIGURATION"] ?? "Debug"
     /// Settings every build of the app and its packages' tests shares, so
     /// they reuse each other's work in one build folder (`buildSettings` adds
     /// the compilation cache's).
@@ -159,6 +162,7 @@ struct Workspace {
     static func load(at root: String) throws -> Workspace {
         let data = try Data(contentsOf: URL(fileURLWithPath: "\(root)/\(configName)"))
         let config = try JSONDecoder().decode(Config.self, from: data)
+        try Native.requireIsolation(config)
         // Reads (and caches) the JSON project, so one that can't be read fails here, once.
         _ = try XCProject.load("\(root)/\(config.project)")
         return Workspace(root: root, config: config)
@@ -197,7 +201,7 @@ struct Workspace {
     }
     var derivedData: String { "\(work)/DerivedData" }
     var products: String { "\(derivedData)/Build/Products" }
-    var productsIphoneos: String { "\(products)/Debug-iphoneos" }
+    var productsIphoneos: String { "\(products)/\(Self.configuration)-iphoneos" }
 
     /// The app scheme's .xctestrun in the build folder. Package test builds
     /// write their own next to it, so it's picked by the scheme it's for
@@ -351,7 +355,7 @@ struct Workspace {
                     // SIMLESS_BUILD_TIMING=1 adds where the build's time went, by kind of task, at the end of its log.
                     let timing = ProcessInfo.processInfo.environment["SIMLESS_BUILD_TIMING"] == "1" ? ["-showBuildTimingSummary"] : []
                     return try Shell.run(["xcodebuild", action,
-                                 "-project", project, "-scheme", config.scheme, "-configuration", "Debug",
+                                 "-project", project, "-scheme", config.scheme, "-configuration", Self.configuration,
                                  "-destination", destination, "-derivedDataPath", derivedData] + timing + settings + exclusion,
                                 cwd: root, logPath: buildLog)
                 }
@@ -385,11 +389,11 @@ struct Workspace {
         var deviceFamily: String? = nil   // TARGETED_DEVICE_FAMILY: "1" is iPhone only
     }
 
-    /// The idiom phone canvases render with: `--idiom`, then `"idiom"`, then
-    /// the phone's for an iPhone-only app (what it gets on an iPhone), else the
-    /// Mac's iPad idiom. nil means the iPad idiom.
+    /// The idiom phone canvases render with: `--idiom`, then `"idiom"`, else the phone's unless the app is for iPad only.
+    /// nil means the Mac's iPad idiom, which a screen with a Stepper always gets (`Render.avoidStepperCrash`).
     func phoneIdiom(_ flag: String?) -> String? {
-        let chosen = flag ?? config.idiom ?? ((try? settings().deviceFamily)?.trimmingCharacters(in: .whitespaces) == "1" ? "phone" : nil)
+        let family = (try? settings().deviceFamily)?.trimmingCharacters(in: .whitespaces)
+        let chosen = flag ?? config.idiom ?? (family == "2" ? "pad" : "phone")
         return chosen == "phone" ? "phone" : nil
     }
 
@@ -407,7 +411,7 @@ struct Workspace {
         for extra in attempts where bs == nil {
             let r = try withDefaultDerivedDataGuard(projectNames: [projectBase, "\(projectBase).simless"]) {
                 try Shell.run(["xcodebuild", "-showBuildSettings", "-json", "-project", project,
-                               "-configuration", "Debug"] + extra, cwd: root, stdoutOnly: true)
+                               "-configuration", Self.configuration] + extra, cwd: root, stdoutOnly: true)
             }
             guard r.code == 0, let start = r.out.firstIndex(of: "["),
                   let arr = try? JSONSerialization.jsonObject(with: Data(r.out[start...].utf8)) as? [[String: Any]] else {

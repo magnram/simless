@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -286,7 +287,8 @@ extension Packages {
           try withBuildToken(count: ws.config.buildConcurrency ?? max(1, ProcessInfo.processInfo.activeProcessorCount / 5)) {
             let t = now()
             Log.step("building \(targets.joined(separator: ", ")) for iOS (log: \(log))")
-            let r = try ws.buildWithCompilationCache { settings in try Shell.run(["xcodebuild", "build-for-testing", "-scheme", scheme, "-configuration", "Debug",
+            // Fork: the configuration is a setting (Project.swift).
+            let r = try ws.buildWithCompilationCache { settings in try Shell.run(["xcodebuild", "build-for-testing", "-scheme", scheme, "-configuration", Workspace.configuration,
                                    "-destination", ws.destination, "-derivedDataPath", ws.derivedData]
                                   + settings + targets.map { "-only-testing:\($0)" }, cwd: p.dir, logPath: log) }
             guard r.code == 0 else {

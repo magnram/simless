@@ -1,0 +1,127 @@
+{
+  "testPlanConfigurations": [],
+  "devices": [],
+  "testNodes": [
+    {
+      "nodeType": "Test Plan",
+      "name": "App",
+      "children": [
+        {
+          "nodeType": "Unit test bundle",
+          "name": "AppTests",
+          "children": [
+            {
+              "nodeType": "Test Suite",
+              "name": "Sums",
+              "nodeIdentifier": "Sums",
+              "children": [
+                {
+                  "nodeType": "Test Case",
+                  "name": "testAdds()",
+                  "nodeIdentifier": "Sums/testAdds()",
+                  "result": "Passed",
+                  "durationInSeconds": 0.1
+                },
+                {
+                  "nodeType": "Test Case",
+                  "name": "testFails()",
+                  "nodeIdentifier": "Sums/testFails()",
+                  "result": "Failed",
+                  "durationInSeconds": 0.1,
+                  "children": [
+                    {
+                      "nodeType": "Failure Message",
+                      "name": "XCTAssertEqual failed: (\"1\") is not equal to (\"2\")",
+                      "sourceLocation": {
+                        "filePath": "/repo/AppTests/Sums.swift",
+                        "lineNumber": 12
+                      }
+                    }
+                  ]
+                },
+                {
+                  "nodeType": "Test Case",
+                  "name": "testSkips()",
+                  "nodeIdentifier": "Sums/testSkips()",
+                  "result": "Skipped",
+                  "durationInSeconds": 0.1,
+                  "children": [
+                    {
+                      "nodeType": "Skip Message",
+                      "name": "Test skipped - no network"
+                    }
+                  ]
+                },
+                {
+                  "nodeType": "Test Case",
+                  "name": "testCrashes()",
+                  "nodeIdentifier": "Sums/testCrashes()",
+                  "result": "Failed",
+                  "durationInSeconds": 0.1,
+                  "children": [
+                    {
+                      "nodeType": "Failure Message",
+                      "name": "Crash: App at closure #1 in Sums.total(_:)"
+                    }
+                  ]
+                },
+                {
+                  "nodeType": "Test Case",
+                  "name": "testRetried()",
+                  "nodeIdentifier": "Sums/testRetried()",
+                  "result": "Failed",
+                  "durationInSeconds": 0.1,
+                  "children": [
+                    {
+                      "nodeType": "Repetition",
+                      "name": "First Run",
+                      "result": "Failed"
+                    },
+                    {
+                      "nodeType": "Repetition",
+                      "name": "Retry 1",
+                      "result": "Passed"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "nodeType": "Test Suite",
+              "name": "Outer",
+              "nodeIdentifier": "Outer",
+              "children": [
+                {
+                  "nodeType": "Test Suite",
+                  "name": "Inner",
+                  "nodeIdentifier": "Inner",
+                  "children": [
+                    {
+                      "nodeType": "Test Case",
+                      "name": "adds(value:)",
+                      "nodeIdentifier": "Outer/Inner/adds(value:)",
+                      "result": "Passed",
+                      "durationInSeconds": 0.1,
+                      "children": [
+                        {
+                          "nodeType": "Arguments",
+                          "name": "1",
+                          "result": "Passed"
+                        },
+                        {
+                          "nodeType": "Arguments",
+                          "name": "2",
+                          "result": "Passed"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

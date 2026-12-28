@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import AppKit
 
@@ -11,8 +12,8 @@ import AppKit
 /// The app runs outside the app sandbox, so simless gives it what the sandbox
 /// gave it before: its own home folder in the slot (documents, caches, tmp),
 /// preferences under the slot's id, and a keychain of its own (the runtime
-/// does those; see Runtime/Native.swift). `"mode": "dfi"` in .simless.json
-/// (or SIMLESS_MODE=dfi) brings back the signed "Designed for iPad" install.
+/// does those; see Runtime/Native.swift).
+/// Fork: every host is isolated (Runtime/Isolation.swift), and the signed `"mode": "dfi"` can't be, so it's refused.
 enum Native {
 
     // MARK: - Mode
@@ -21,6 +22,25 @@ enum Native {
     static func enabled(_ ws: Workspace) -> Bool {
         let mode = ProcessInfo.processInfo.environment["SIMLESS_MODE"] ?? ws.config.mode ?? "native"
         return mode != "dfi"
+    }
+
+    /// Fork: stops when the project or the shell asks for hosts without isolation.
+    static func requireIsolation(_ config: Config, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        if let mode = environment["SIMLESS_MODE"] ?? config.mode, mode != "native" {
+            throw SimlessError("the mode \"\(mode)\" is refused: this copy of simless isolates every host, and only native hosts can be. Remove it from "
+                + (environment["SIMLESS_MODE"] != nil ? "SIMLESS_MODE" : "\"mode\" in \(Workspace.configName)"))
+        }
+        if let value = environment["SIMLESS_ISOLATE"], value != "1" {
+            throw SimlessError("SIMLESS_ISOLATE is \"\(value)\", and only 1 is allowed: this copy of simless isolates every host")
+        }
+        if config.isolate == false {
+            throw SimlessError("\"isolate\": false in \(Workspace.configName) is refused: this copy of simless isolates every host")
+        }
+    }
+
+    /// Fork: a slot that isn't prepared for the native mode has no isolation, so nothing starts from it.
+    static func requirePrepared(_ slot: SlotRecord) throws {
+        guard isNative(slot) else { throw SimlessError("not starting \(slot.slotID): it isn't prepared as a native, isolated host; run `simless up`") }
     }
 
     /// Whether the slot was prepared for the native mode (what its launches follow).
@@ -58,6 +78,10 @@ enum Native {
         let fm = FileManager.default
         // A host still running the previous build would keep the port and answer
         // for the new one (an install stops it in the dfi mode).
+        Slots.stop(slot)
+        // Fork: nor may another command start it from here until its new record is there.
+        let lock = try SlotLock.changing(slot.slotID)
+        defer { lock.unlock() }
         Slots.stop(slot)
         let dir = appDir(slot)
         try? fm.removeItem(atPath: dir)
@@ -110,6 +134,7 @@ enum Native {
         try stageTestFrameworks(slot)
         try makeHome(slot)
         fm.createFile(atPath: marker(slot), contents: nil)
+        LaunchGuard.register(app)
         Log.step("slot \(slot.slotID) prepared in \(secs(t))")
     }
 
@@ -201,8 +226,11 @@ enum Native {
     /// The folders a fresh install's container starts with.
     static func makeHome(_ slot: SlotRecord) throws {
         let h = home(slot)
-        for sub in ["Documents", "Library/Caches", "Library/Preferences", "Library/Application Support", "tmp"] {
-            try mkdirp("\(h)/\(sub)")
+        // Fork: a link the app left in place of one of these would lead simless out of the slot.
+        for sub in ["", "/Documents", "/Library", "/Library/Caches", "/Library/Preferences", "/Library/Application Support", "/tmp"] {
+            var info = stat()
+            if lstat(h + sub, &info) == 0, info.st_mode & S_IFMT == S_IFLNK { unlink(h + sub) }
+            try mkdirp(h + sub)
         }
     }
 
@@ -253,17 +281,21 @@ enum Native {
         }
     }
 
-    /// Whether the slot's hosts get a sandbox of their own (SIMLESS_ISOLATE=1 or `"isolate": true`).
-    static func isolated(_ ws: Workspace?) -> Bool {
-        if let e = ProcessInfo.processInfo.environment["SIMLESS_ISOLATE"] { return e == "1" }
-        return ws?.config.isolate ?? false
+    /// The Unix socket the slot's test and UI hosts listen on (Runtime/Runtime.swift),
+    /// or nil when its path is too long for one: those are reached by port only.
+    static func runtimeSocket(_ slot: SlotRecord) -> String? { runtimeSocket(inSlotDir: slot.dir) }
+
+    static func runtimeSocket(inSlotDir dir: String) -> String? {
+        let path = "\(dir)/host.sock"
+        return path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) ? path : nil
     }
 
     /// What every native launch adds to the environment.
-    static func environment(_ slot: SlotRecord) -> [String: String] {
+    static func environment(_ slot: SlotRecord) throws -> [String: String] {
         let h = home(slot)
-        var env = isolation(slot)
+        var env = try isolation(slot)
         env.merge(environmentBase(h)) { $1 }
+        if slot.kind != nil, let path = runtimeSocket(slot) { env["SIMLESS_RUNTIME_SOCKET"] = path }
         // An iOS process's malloc returns freed pages to the system; a Mac
         // process's keeps them, which left a render host ~20 MB bigger than a
         // "Designed for iPad" one after a few dozen renders. Returning them at
@@ -276,14 +308,20 @@ enum Native {
 
     /// For an isolated host: what it may write (its slot) and read in the
     /// user's home (its worktree, its build folder, local packages outside it).
-    private static func isolation(_ slot: SlotRecord) -> [String: String] {
-        let ws = try? Workspace.load(at: slot.worktree)
-        guard isolated(ws) else { return [:] }
+    private static func isolation(_ slot: SlotRecord) throws -> [String: String] {
+        let ws = try workspace(slot)
         var readable = [slot.worktree, Paths.workDir(forWorktree: slot.worktree)]
-        for p in ws?.packages ?? [] { readable.append(URL(fileURLWithPath: "\(slot.worktree)/\(p)").standardizedFileURL.path) }
+        for p in ws.packages { readable.append(URL(fileURLWithPath: "\(slot.worktree)/\(p)").standardizedFileURL.path) }
         return ["SIMLESS_ISOLATE_SLOT": slot.dir, "SIMLESS_ISOLATE_USER_HOME": Paths.home,
                 "SIMLESS_ISOLATE_READ": readable.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }.joined(separator: "\n"),
                 "SIMLESS_ISOLATE_PORT": String(slot.port)]
+    }
+
+    /// Fork: the slot's project, whose settings say what its hosts may do. An unreadable one stops the start.
+    static func workspace(_ slot: SlotRecord) throws -> Workspace {
+        do { return try Workspace.load(at: slot.worktree) } catch {
+            throw SimlessError("not starting \(slot.slotID): can't use \(slot.worktree)/\(Workspace.configName), which says what a host may do (\(error))")
+        }
     }
 
     private static func environmentBase(_ h: String) -> [String: String] {
@@ -299,22 +337,43 @@ enum Native {
     /// output going to `log`.
     @discardableResult
     static func launch(_ slot: SlotRecord, env extra: [String: String], args: [String], log: String) throws -> pid_t {
+        try LaunchGuard.check(slot)
+        do {
+            let pid = try launchChecked(slot, env: extra, args: args, log: log)
+            try LaunchGuard.started(slot, pid: pid) { slot.answers }
+            return pid
+        } catch { LaunchGuard.letGo(slot.slotID); throw error }
+    }
+
+    private static func launchChecked(_ slot: SlotRecord, env extra: [String: String], args: [String], log: String) throws -> pid_t {
+        // Fork: SimlessRuntime puts the host in its sandbox and blocks the network, so none starts without it.
+        let runtime = RuntimeHost.runtime(slot)
+        guard exists(runtime) else { throw SimlessError("not starting \(slot.slotID): \(runtime), which isolates it, is missing; run `simless up`") }
         let exe = executable(try app(slot))
         var env: [String: String] = [:]
         let mine = ProcessInfo.processInfo.environment
         if let root = mine["SIMLESS_COVERAGE_DIR"] {
             let directory = URL(fileURLWithPath: root).appendingPathComponent(slot.slotID)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try exe.write(to: directory.appendingPathComponent("executable"), atomically: true, encoding: .utf8)
+            // Fork: the slot's hosts may write there.
+            try SharedFolder(root, slot.slotID).write("executable", Data(exe.utf8))
             // Continuous mode keeps counters readable while the render host is still running.
             env["LLVM_PROFILE_FILE"] = directory.appendingPathComponent("%p-%m%c.profraw").path
         }
         for key in ["USER", "LOGNAME", "SHELL", "LANG", "SIMLESS_PERMISSIONS", "SIMLESS_DYNAMIC_TYPE"] { env[key] = mine[key] }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-        for (k, v) in environment(slot) { env[k] = v }
+        for (k, v) in try environment(slot) { env[k] = v }
         for (k, v) in extra { env[k] = v }
+        guard env["DYLD_INSERT_LIBRARIES"] == runtime, env["SIMLESS_NATIVE"] == "1", env["SIMLESS_ISOLATE_SLOT"] == slot.dir,
+              env["SIMLESS_ISOLATE_USER_HOME"] == Paths.home else {
+            throw SimlessError("not starting \(slot.slotID): its environment doesn't ask for isolation")
+        }
         try? FileManager.default.removeItem(atPath: log)
-        return try spawn(exe, args: args, env: env, log: log)
+        let pid = try spawn(exe, args: args, env: env, log: log)
+        // Another simless may have stopped everything since the check.
+        do { try LaunchGuard.refuseIfStopped() } catch { kill(pid, SIGKILL); throw error }
+        try Protection.confirm(pid, of: slot.slotID) { slot.answers }
+        return pid
     }
 
     /// posix_spawn in a session of its own, with only stdin (/dev/null) and the
@@ -345,8 +404,17 @@ enum Native {
 
     /// Processes running the slot's app (any copy of it under the slot's folder).
     static func pids(_ slot: SlotRecord) -> [pid_t] {
-        let prefix = appDir(slot) + "/"
-        return allPids().filter { path(of: $0)?.hasPrefix(prefix) ?? false }
+        pids(under: appDir(slot))
+    }
+
+    /// Fork: whether the process runs a program of the slot's app, by the path the kernel has for it.
+    static func isApp(_ pid: pid_t, of slot: SlotRecord) -> Bool { pid > 0 && path(of: pid)?.hasPrefix(appDir(slot) + "/") ?? false }
+
+    /// Whether any process runs a program from `folder`.
+    static func hasProcess(under folder: String) -> Bool { !pids(under: folder).isEmpty }
+
+    static func pids(under folder: String) -> [pid_t] {
+        allPids().filter { path(of: $0)?.hasPrefix(folder + "/") ?? false }
     }
 
     private static func allPids() -> [pid_t] {
@@ -363,6 +431,46 @@ enum Native {
         // Paths under /tmp come back as /private/tmp.
         let p = String(cString: buf)
         return p.hasPrefix("/private/") && !Paths.slots.hasPrefix("/private/") ? String(p.dropFirst("/private".count)) : p
+    }
+
+    /// Kills what this command started and the hosts of every slot, again and again until none is left: one may be
+    /// starting meanwhile. Returns those still there after `limit` seconds.
+    static func killEverything(limit: Double = 10) -> [pid_t] {
+        killAll(limit: limit) { descendants(of: getpid()) + pids(under: Paths.slots) }
+    }
+
+    /// Fork: kills only what this command started, its hosts among them.
+    static func killOwn(limit: Double = 10) -> [pid_t] { killAll(limit: limit) { descendants(of: getpid()) } }
+
+    /// Fork: kills what `find` finds until it finds nothing for a quarter of a second.
+    static func killAll(limit: Double, _ find: () -> [pid_t]) -> [pid_t] {
+        let deadline = now() + limit
+        var quiet = 0
+        while true {
+            let left = Set(find()).subtracting([getpid()])
+            quiet = left.isEmpty ? quiet + 1 : 0
+            if quiet > 5 || now() > deadline { return left.sorted() }
+            left.forEach { kill($0, SIGKILL) }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    /// What this process and its children started, and still runs.
+    private static func descendants(of root: pid_t) -> [pid_t] {
+        let parents = allPids().compactMap { pid in info(pid).map { (pid, pid_t($0.pbi_ppid)) } }
+        var found: Set<pid_t> = [root]
+        while true {
+            let more = parents.filter { found.contains($0.1) && !found.contains($0.0) }.map(\.0)
+            if more.isEmpty { return found.subtracting([root]).sorted() }
+            found.formUnion(more)
+        }
+    }
+
+    /// What the kernel says about a process, nil when it has ended (also when nobody has waited for it yet).
+    static func info(_ pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return pid > 0 && proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size && info.pbi_status != UInt32(SZOMB) ? info : nil
     }
 
     /// Terminates every process of the slot, escalating to SIGKILL.

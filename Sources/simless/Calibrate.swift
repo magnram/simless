@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -36,7 +37,7 @@ enum Calibrate {
         let deviceType = options.device ?? simDeviceType
         let udid = try createSimulator(runtime: options.runtime, device: deviceType)
         defer { deleteSimulator(udid) }
-        let simPort = try freePort(avoiding: Set(GlobalState.load().slots.map(\.port)))
+        let simPort = try freePort(avoiding: Set(try GlobalState.load().slots.map(\.port)))
         try buildAndLaunch(ws: ws, udid: udid, port: simPort)
         let sim = try LineClient(port: simPort, timeout: 30)
         var mac = try host.client(timeout: 30)

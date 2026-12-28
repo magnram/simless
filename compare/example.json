@@ -1,0 +1,20 @@
+{
+  "leaveOut": {
+    "AppTests/ServerTests": "needs a local server"
+  },
+  "suites": {
+    "unit": {
+      "simless": ["AppTests"],
+      "simulator": ["scripts/unit-tests.sh", "-only-testing:AppTests", "-skip-testing:AppTests/ServerTests"],
+      "simulatorSome": ["scripts/unit-tests.sh"],
+      "one": "-only-testing:{id}"
+    },
+    "flows": {
+      "ui": true,
+      "simless": ["AppUITests"],
+      "simulator": ["scripts/ui-tests.sh"],
+      "simulatorSome": ["scripts/ui-tests.sh"],
+      "one": "{method}"
+    }
+  }
+}

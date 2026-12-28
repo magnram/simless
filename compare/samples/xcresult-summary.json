@@ -1,0 +1,11 @@
+{
+  "title": "Test - App",
+  "result": "Failed",
+  "totalTestCount": 6,
+  "passedTests": 2,
+  "failedTests": 3,
+  "skippedTests": 1,
+  "expectedFailures": 0,
+  "startTime": 0,
+  "finishTime": 9
+}

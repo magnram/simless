@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -782,9 +783,7 @@ final class Session {
     /// files, preferences and caches earlier runs saved would make results
     /// depend on how often the tests ran before.
     private func wipe() {
-        if Native.isNative(slot) { return Native.wipe(slot) }
-        guard let app = try? RuntimeHost.installedApp(slot) else { return }
-        Cleanup.wipeContainer(app: app, runtime: "\(slot.dir)/SimlessRuntime.dylib")
+        Native.wipe(slot)
     }
 
     private func freshHost() throws -> LineClient {
@@ -794,8 +793,9 @@ final class Session {
         let saved = (try? String(contentsOfFile: "\(slot.dir)/standby-token", encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
         let token = saved.first
         let sameRuntime = saved.count > 1 && saved[1] == String(mtime("\(slot.dir)/SimlessRuntime.dylib"))
-        if sameRuntime, let c = try? LineClient(port: slot.port, timeout: 2), let h = try? c.call(["cmd": "hello"]),
-           (h["loaded"] as? [String] ?? []).isEmpty, let token, h["token"] as? String == token {
+        if sameRuntime, let c = try? slot.runtimeClient(timeout: 2), let h = try? c.call(["cmd": "hello"]),
+           (h["loaded"] as? [String] ?? []).isEmpty, let token, h["token"] as? String == token,
+           Protection.holds(Protection.pid(in: h), of: slot) {
             // The standby host's output becomes this run's log.
             try? FileManager.default.removeItem(atPath: "\(slot.dir)/host.log")
             try? FileManager.default.moveItem(atPath: "\(slot.dir)/standby.log", toPath: "\(slot.dir)/host.log")
@@ -813,7 +813,7 @@ final class Session {
             try RuntimeHost.launch(slot, env: environment())
         }
         Log.debug("test host up in \(secs(t))")
-        return try LineClient(port: slot.port, timeout: 30)
+        return try slot.runtimeClient(timeout: 30)
     }
 
     /// Leaves a fresh host starting in the background for the next run.
@@ -822,20 +822,18 @@ final class Session {
         wipe()
         let token = UUID().uuidString
         try? "\(token)\n\(mtime("\(slot.dir)/SimlessRuntime.dylib"))".write(toFile: "\(slot.dir)/standby-token", atomically: true, encoding: .utf8)
-        let env = RuntimeHost.baseEnvironment(slot).merging(environment()) { $1 }
-            .merging(["SIMLESS_RUNTIME_PORT": String(slot.port), "SIMLESS_HOST_TOKEN": token,
-                      // A standby host runs the app's idle work (animations, timers) for
-                      // nothing; it goes away after 10 minutes without a run.
-                      "SIMLESS_IDLE": String(ws.standbyIdleMinutes * 60)]) { $1 }
-        guard let app = try? RuntimeHost.installedApp(slot) else { return }
-        if Native.isNative(slot) {
-            _ = try? Native.launch(slot, env: env, args: [], log: "\(slot.dir)/standby.log")
-            return
+        do {
+            try Native.requirePrepared(slot)
+            let env = try RuntimeHost.baseEnvironment(slot).merging(environment()) { $1 }
+                .merging(["SIMLESS_RUNTIME_PORT": String(slot.port), "SIMLESS_HOST_TOKEN": token,
+                          // A standby host runs the app's idle work (animations, timers) for
+                          // nothing; it goes away after 10 minutes without a run.
+                          "SIMLESS_IDLE": String(ws.standbyIdleMinutes * 60)]) { $1 }
+            try Native.launch(slot, env: env, args: [], log: "\(slot.dir)/standby.log")
+        } catch {
+            // This run's results stand; the next one starts its own host, or says why it can't.
+            Log.info("note: no standby host for the next run: \(error)")
         }
-        var cmd = ["/usr/bin/open", "-g", "-j", "--stderr", "\(slot.dir)/standby.log", "--stdout", "\(slot.dir)/standby.log"]
-        for (k, v) in env.sorted(by: { $0.key < $1.key }) { cmd += ["--env", "\(k)=\(v)"] }
-        try? FileManager.default.removeItem(atPath: "\(slot.dir)/standby.log")
-        _ = try? Shell.run(cmd + [app])
     }
 
     // MARK: Running
@@ -949,6 +947,7 @@ final class Session {
                 }
                 break
             } catch where attempt == 1 {
+                Log.info("  note: \(slot.slotID) didn't answer (\(error)); trying once more with a fresh host")
                 RuntimeHost.terminateAll(slot)
             }
         }
@@ -964,7 +963,7 @@ final class Session {
                                                 "skip": skp.map { regex($0) } + exact.map { regex($0, exact: true) }]]
         if let width { request["width"] = width }
         // Short reads so the watchdog runs between events.
-        let stream = try LineClient(port: slot.port, timeout: 0.5)
+        let stream = try slot.runtimeClient(timeout: 0.5)
         try stream.send(request)
         var running: [String: Double] = [:]
         var finished = Set<String>()

@@ -1,0 +1,41 @@
+{
+  "ok": false,
+  "selected": 8,
+  "tests": {
+    "AppTests/Sums/testAdds": {
+      "status": "passed",
+      "seconds": 0.1
+    },
+    "AppTests/Sums/testFails": {
+      "status": "failed",
+      "issues": [
+        "Sums.swift:12: XCTAssertEqual failed: (\"1\") is not equal to (\"2\")"
+      ],
+      "seconds": 0.1
+    },
+    "AppTests/Sums/testSkips": {
+      "status": "skipped",
+      "reason": "no network"
+    },
+    "AppTests/Sums/testCrashes": {
+      "status": "crashed",
+      "reason": "Fatal error: Index out of range"
+    },
+    "AppTests/Sums/testRetried": {
+      "status": "flaky",
+      "reason": "failed in the full run, passed when run again alone"
+    },
+    "AppTests/Sums/testGone": {
+      "status": "not-run",
+      "reason": "selected, but it never ran"
+    },
+    "AppTests/Outer/Inner/adds(value:)": {
+      "status": "passed",
+      "seconds": 0.1
+    },
+    "AppTests/Server/testCalls": {
+      "status": "simulator-only",
+      "reason": "needs a local server"
+    }
+  }
+}

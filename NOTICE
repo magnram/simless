@@ -6,3 +6,9 @@ in Templates/, which are licensed under MIT No Attribution (see
 LICENSES/MIT-0.txt). `simless init` and `simless skill install` copy those files
 into your app or your machine; you may use, modify and ship them without
 attribution or notice requirements.
+
+This is a modified version of simless (abacusai/simless, commit b930130).
+It is not made or approved by Abacus.AI, Inc. Each changed or added file says
+so, except JSON files, which take no comments. CHANGELOG.md lists the changes,
+which are under the same licenses. Added files with the copyright line of
+Abacus.AI, Inc. hold some code from the original.

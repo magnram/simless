@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Charts
 import SwiftUI
@@ -23,6 +24,10 @@ struct BehaviorLab: View {
         case "menu": SubmenuLab()
         case "waits": WaitsLab()
         case "sheet": SheetLab()
+        case "strict": StrictLab()
+        case "disabled": DisabledLab()
+        case "lowsheet": LowSheetLab()
+        case "behindbar": BehindBarLab()
         case "tabs": TabsView()
         default: Text("Unknown lab \(name)")
         }
@@ -263,6 +268,123 @@ private struct SheetLabContent: View {
                         .accessibilityLabel(Text("Close"))
                     }
                 }
+        }
+    }
+}
+
+/// What a UI test must not get away with: names that match twice, a field
+/// without focus, a button under an alert or the keyboard, a row half out of sight.
+struct StrictLab: View {
+    @State private var taps = 0
+    @State private var text = ""
+    @State private var alert = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("taps \(taps)").accessibilityIdentifier("lab.taps")
+            Button("Twin") { taps += 1 }
+            Button("Twin") { taps += 1 }
+            Button("Show alert") { alert = true }
+            TextField("Name", text: $text).accessibilityIdentifier("lab.name")
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(0..<6) { i in
+                        Button("Tall \(i)") { taps += 10 }
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                            .contentShape(Rectangle())
+                    }
+                }
+            }
+            .frame(height: 250)
+            Spacer()
+            Button("Bottom") { taps += 100 }.accessibilityIdentifier("lab.bottom")
+        }
+        .padding()
+        .ignoresSafeArea(.keyboard)
+        .alert("Sure?", isPresented: $alert) { Button("OK") {} }
+    }
+}
+
+/// Controls that are turned off: a tap on one does nothing.
+struct DisabledLab: View {
+    @State private var log = "nothing"
+    @State private var count = 3
+    @State private var level = 0.5
+    @State private var alert = false
+    @State private var name = ""
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Text(log).accessibilityIdentifier("lab.log")
+            Text("count \(count) level \(Int(level * 100))").accessibilityIdentifier("lab.values")
+            Group {
+                Button("Off button") { log = "button" }
+                Stepper("Off stepper", value: $count, in: 0...10)
+                Slider(value: $level).accessibilityIdentifier("lab.slider")
+                Menu("Off menu") { Button("Inside") { log = "menu" } }
+            }
+            .disabled(true)
+            Menu("Menu") {
+                Button("Off item") { log = "item" }.disabled(true)
+                Button("On item") { log = "on" }
+            }
+            Button("Ask") { alert = true }
+        }
+        .padding()
+        .alert("Name it", isPresented: $alert) {
+            Button("Save") { log = "saved" }.disabled(name.isEmpty)
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
+/// A low sheet whose field takes focus as it opens: an iPhone moves the sheet
+/// up, so its Save button stays above the keyboard.
+struct LowSheetLab: View {
+    @State private var shown = false
+    @State private var saved = "nothing"
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Text(saved).accessibilityIdentifier("lab.log")
+            Button("Open") { shown = true }
+        }
+        .sheet(isPresented: $shown) {
+            LowSheet { saved = $0; shown = false }.presentationDetents([.fraction(0.4)])
+        }
+    }
+
+    private struct LowSheet: View {
+        let onSave: (String) -> Void
+        @State private var text = ""
+        @FocusState private var focused: Bool
+
+        var body: some View {
+            NavigationStack {
+                Form { TextField("Amount", text: $text).accessibilityIdentifier("lab.amount").focused($focused) }
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Save") { onSave(text) } } }
+                    .onAppear { focused = true }
+            }
+        }
+    }
+}
+
+/// Rows that go on behind the tab bar, some of them covered by it.
+struct BehindBarLab: View {
+    @State private var tapped = "nothing"
+
+    var body: some View {
+        TabView {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(0..<60) { i in
+                        Button("Row \(i)") { tapped = "row \(i)" }.frame(height: 30)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .top) { Text(tapped).accessibilityIdentifier("lab.log") }
+            .tabItem { Label("Rows", systemImage: "list.bullet") }
+            Text("Other screen").tabItem { Label("Other", systemImage: "star") }
         }
     }
 }

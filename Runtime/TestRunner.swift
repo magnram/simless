@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 import UIKit
@@ -260,6 +261,8 @@ final class XCTestObserver: NSObject {
             location = "\(url.lastPathComponent):\(loc.value(forKey: "lineNumber") as? Int ?? 0)"
         }
         // XCTIssue.type: 0 assertionFailure, 1 thrownError, 2 uncaughtException, 3 performanceRegression, 4 system, 5 unmatchedExpectedFailure
+        // Fork: XCTest notes a warning, but the test still passes.
+        guard issue.value(forKey: "isFailure") as? Bool ?? true else { return }
         failed.insert(id)
         connection.send(["event": "issue", "id": id, "message": message, "location": location, "failure": true])
     }

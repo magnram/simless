@@ -1,5 +1,7 @@
 # Security policy
 
+> This is a modified version of abacusai/simless. Every host also runs in a sandbox of its own ([architecture](docs/architecture.md)), and the parts below about signing and SimlessAgent apply only to the signed mode, which this version refuses.
+
 simless is a local developer tool. It builds your app, installs signed copies of it on your Mac, runs them as hidden render hosts, and loads code patches into them. An optional helper, SimlessAgent, runs with Full Disk Access to place those patches. This document defines the supported versions, the trust model, and the private reporting process.
 
 ## Supported versions
@@ -13,7 +15,7 @@ Security fixes ship in the next release. We do not maintain backport branches.
 
 ## Report a vulnerability
 
-Use [GitHub private vulnerability reporting](https://github.com/abacusai/simless/security/advisories/new). If that form is unavailable, email [support@abacus.ai](mailto:support@abacus.ai).
+Use [GitHub private vulnerability reporting](https://github.com/magnram/simless/security/advisories/new) for this version. If the problem is also in the original [abacusai/simless](https://github.com/abacusai/simless), report it there too, under its own security policy.
 
 Do not open a public issue for an unpatched vulnerability. Do not include signing certificates, provisioning profiles, credentials, or proprietary app code in a report.
 
@@ -69,7 +71,7 @@ The following are not vulnerabilities on their own:
 - unauthenticated loopback access to render hosts, as documented above;
 - breakage caused by macOS or Xcode changes to private APIs;
 - behavior of your own app code inside a render host;
-- modified or unofficial builds of simless; and
+- builds with other changes than this repository's; and
 - issues that affect only an unsupported release and are fixed in the latest release.
 
-If an issue falls outside this policy but causes a reproducible defect, use the [bug report form](https://github.com/abacusai/simless/issues/new?template=bug_report.yml).
+If an issue falls outside this policy but causes a reproducible defect, open an issue in this repository.

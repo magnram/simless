@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -19,8 +20,11 @@ simless: fast, headless, simulator-free SwiftUI checks for AI agents.
   simless act <fixture> <step>...  render, then tap/type/swipe/longpress/wait/wait-for, then print the tree + issues
         steps: tap "<label|#id>"  type "<#id|label>" "<text>"  swipe up|down|left|right [on "<label|#id>"]
                longpress "<label|#id>"  wait <ms>   (and --device, --dark, --png, --json like render)
+  simless frames <fixture> [<step>...] --png <dir>   the steps of act, with pictures from the last one on: an animation,
+        a sheet, a tab or a pushed page while it moves; without steps, the screen as it comes up
+        [--for <ms, default 1000>] [--every <ms, default 33>]; each picture's name and frames.json have its time
         [--dark] [--device iphone|iphone-small|iphone-max|ipad] [--matrix] [--png <file|dir>] [--json]
-        [--locale <lang, e.g. hr>] [--text-size xs…xxxl|ax1…ax5] [--idiom phone] [--settle <ms>]
+        [--locale <lang, e.g. hr>] [--text-size xs…xxxl|ax1…ax5] [--idiom phone|pad] [--settle <ms>]
         --matrix: light+dark × iphone, iphone-small, ipad
   simless reload [files...]        hot-reload edited view files (default: all edited since `simless up`)
         [--render <fixture|all>] [--no-fallback] [--dry-run]
@@ -68,7 +72,7 @@ struct Args {
 
     init(_ raw: [String]) {
         let valued: Set<String> = ["--hosts", "--device", "--png", "--render", "--kit-dir", "--scheme", "--project", "--test-target", "--template",
-                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from"]
+                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from", "--every", "--for"]
         let repeatable: Set<String> = ["--skip"]
         var i = 0
         while i < raw.count {
@@ -140,7 +144,8 @@ func cmdInit(_ args: Args) throws {
     // An existing .simless.json is kept (re-running init updates SimlessKit);
     // --force writes a fresh one.
     let configPath = "\(root)/\(Workspace.configName)"
-    let existing = args.flags.contains("--force") ? nil : (try? Workspace.load(at: root))?.config
+    // Fork: one that can't be used stops here, and isn't written over.
+    let existing = args.flags.contains("--force") || !exists(configPath) ? nil : try Workspace.load(at: root).config
     let config = existing ?? Config(project: project, scheme: scheme, appTarget: appTarget, testTarget: testTarget,
                                     kitDir: kitDir, sourceDirs: [sourceDir], packages: packages.isEmpty ? nil : packages)
     if existing == nil {
@@ -435,16 +440,24 @@ func skillNote() -> String? {
 
 func currentSlot(_ ws: Workspace) throws -> SlotRecord {
     let settings = try ws.settings()
-    let state = GlobalState.load()
-    guard let slot = state.slots.first(where: { $0.bundleBase == settings.bundleID && $0.worktree == ws.root && $0.kind == nil }) else {
-        throw SimlessError("no host for this worktree; run `simless up`")
+    func find() throws -> SlotRecord? {
+        try GlobalState.load().slots.first { $0.bundleBase == settings.bundleID && $0.worktree == ws.root && $0.kind == nil }
     }
+    // Fork: no cleanup removes it while this command runs.
+    if let slot = try find() { try SlotLock.use(slot.slotID) }
+    guard let slot = try find() else { throw SimlessError("no host for this worktree; run `simless up`") }
     return slot
 }
 
 /// The slot with a running host, launching it if it is installed but stopped.
 func runningSlot(_ ws: Workspace) throws -> SlotRecord {
     let slot = try currentSlot(ws)
+    try RuntimeHost.requireCurrentRuntime(slot)
+    // Fork: one that runs already must be isolated too (an older simless may have started it).
+    if let stats = slot.stats(), !Protection.holds(Protection.pid(in: stats), of: slot) {
+        Log.info("note: \(slot.slotID) runs without its sandbox; stopping it and starting it again")
+        Slots.terminateAll(slot)
+    }
     return slot.stats() == nil ? try Slots.launch(slot, idleMinutes: ws.idleMinutes) : slot
 }
 
@@ -576,7 +589,7 @@ func cmdUp(_ args: Args) throws {
     print("live reload: \(Agent.liveStatus(probeSlot: live).map { "off (\($0)); reloads use warm mode" } ?? "on")\(Native.isNative(live) ? " (native: unsigned, no agent needed)" : "")")
     if let note = skillNote() { print(note) }
     testsReady.wait()
-    Cleanup.enforceDiskLimit(keeping: ws)
+    try Cleanup.enforceDiskLimit(keeping: ws)
     // The host runs and renders what was built; --strict fails the command
     // when a preview isn't among it, so a pipeline sees the one that broke.
     if args.flags.contains("--strict") {
@@ -597,7 +610,7 @@ func cmdRender(_ args: Args) throws {
 }
 
 /// The kit each feature first needs (older kits keep working without it).
-let localeKit = 3, settleKit = 4, actKit = 5
+let localeKit = 3, settleKit = 4, actKit = 5, framesKit = 8
 
 func render(slot start: SlotRecord, target: String, args: Args, ws: Workspace) throws {
     var slot = start
@@ -728,6 +741,11 @@ func fullBuildReason(ws: Workspace, slot: SlotRecord, files: [String],
 func cmdReload(_ args: Args) throws {
     let ws = try Workspace.load()
     if args.flags.contains("--dry-run") { return try reloadDryRun(ws, args) }
+    // Fork: before the host starts, not after: its runtime isolates it, and an older one may do that worse.
+    if (try? RuntimeHost.requireCurrentRuntime(currentSlot(ws))) == nil {
+        Log.step("SimlessRuntime changed; full rebuild")
+        try cmdUp(args)
+    }
     var slot = try runningSlot(ws)
     let t = now()
     if args.positional.isEmpty && !exists(ws.snapshotPath) {
@@ -814,7 +832,7 @@ func reloadDryRun(_ ws: Workspace, _ args: Args) throws {
 
 /// `simless status --json`, for a daemon that watches a build machine.
 func statusJSON() throws {
-    let state = GlobalState.load()
+    let state = try GlobalState.load()
     var hosts: [[String: Any]] = []
     for s in state.slots.sorted(by: { $0.port < $1.port }) {
         var h: [String: Any] = ["slot": s.slotID, "port": s.port, "worktree": s.worktree,
@@ -888,7 +906,8 @@ func cmdTest(_ args: Args) throws { try TestEngine.run(args) }
 
 func cmdStatus(_ args: Args) throws {
     if args.flags.contains("--json") { return try statusJSON() }
-    let state = GlobalState.load()
+    do { try LaunchGuard.refuseIfStopped() } catch { print(error) }
+    let state = try GlobalState.load()
     if state.slots.isEmpty { print("no hosts"); return }
     var totalMB = 0.0, running = 0
     for s in state.slots.sorted(by: { $0.port < $1.port }) {
@@ -942,7 +961,7 @@ func cmdDown(_ args: Args) throws {
     var slots: [SlotRecord]
     let here = try? Workspace.load()
     if args.flags.contains("--all") {
-        slots = GlobalState.load().slots
+        slots = try GlobalState.load().slots
         // Another session's test run keeps its hosts: stopping them would fail its tests.
         let busy = Set(Budget.running().map(\.worktree))
         for worktree in busy.sorted() where worktree != here?.root {
@@ -952,7 +971,7 @@ func cmdDown(_ args: Args) throws {
     } else {
         // This worktree's render host and its test and UI hosts.
         guard let here else { throw SimlessError("not in a simless worktree; `simless down --all` stops every worktree's hosts") }
-        slots = GlobalState.load().slots.filter { $0.worktree == here.root }
+        slots = try GlobalState.load().slots.filter { $0.worktree == here.root }
     }
     // Only stops: the next render/reload relaunches in ~1 s. `simless clean` (or the
     // automatic cleanup when a worktree is deleted) removes slots and caches.
@@ -984,7 +1003,7 @@ func cmdAgent(_ args: Args) throws {
             It can only copy simless's patch dylibs into the temp folder of Simless render-host containers.
             """)
     default:
-        let probe = GlobalState.load().slots.first { $0.stats() != nil }
+        let probe = try GlobalState.load().slots.first { $0.stats() != nil }
         print("live reload: \(Agent.liveStatus(probeSlot: probe).map { "off (\($0))" } ?? "on")")
     }
 }
@@ -1009,7 +1028,11 @@ if args.flags.contains("--help") || args.flags.contains("-h") {
 }
 
 do {
-    if !["help", "-h", "--help", "init", "skill", "version", "--version"].contains(command) { Cleanup.collectGarbage() }
+    if !["help", "-h", "--help", "init", "skill", "version", "--version"].contains(command) { try Cleanup.collectGarbage() }
+    // Fork: refuses at once, instead of after a build. With --json the refusal comes as JSON, from the start itself.
+    if ["up", "render", "start", "reload", "act", "frames", "test", "calibrate"].contains(command) {
+        if args.flags.contains("--json") { try? LaunchGuard.begin() } else { try LaunchGuard.begin() }
+    }
     switch command {
     case "init": try cmdInit(args)
     case "up": if args.flags.contains("--json") { JSONReport.up(args) } else { try cmdUp(args) }
@@ -1018,6 +1041,7 @@ do {
     case "current": try cmdCurrent(args)
     case "reload": if args.flags.contains("--json") { JSONReport.reload(args) } else { try cmdReload(args) }
     case "act": try Act.run(args)
+    case "frames": try Act.run(args, recorder: FrameRecorder(args))
     case "test": try cmdTest(args)
     case "status": try cmdStatus(args)
     case "doctor": try cmdDoctor(args)

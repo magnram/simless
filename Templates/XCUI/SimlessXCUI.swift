@@ -2,6 +2,7 @@
 // Copyright 2026 Abacus.AI, Inc. MIT No Attribution: you may use, copy, modify
 // and distribute this file without restriction or attribution. Provided "as is",
 // without warranty of any kind.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 // simless's XCUITest API, compiled into your UI test target's module by
 // `simless test` (it's never added to your project). Types declared in a
@@ -39,8 +40,38 @@ final class SimlessUIHost: @unchecked Sendable {
 
     private func connect() -> Bool {
         if fd >= 0 { return true }
+        // A native host's Unix socket, which macOS doesn't close under it; else its port.
+        guard let s = socketPath.isEmpty ? connectPort() : connectPath(socketPath) else { return false }
+        var tv = timeval(tv_sec: 60, tv_usec: 0)
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        // Writing to a host that went away fails, and doesn't end the test runner (SIGPIPE).
+        var yes: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        fd = s
+        pending = Data()
+        return true
+    }
+
+    private var socketPath: String { env["SIMLESS_HOST_ENV_SIMLESS_RUNTIME_SOCKET"] ?? "" }
+
+    private func connectPath(_ path: String) -> Int32? {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { return nil }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard rc == 0 else { let e = errno; close(s); errno = e; return nil }
+        return s
+    }
+
+    private func connectPort() -> Int32? {
         let s = socket(AF_INET, SOCK_STREAM, 0)
-        guard s >= 0 else { return false }
+        guard s >= 0 else { return nil }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(UInt16(port).bigEndian)
@@ -48,12 +79,8 @@ final class SimlessUIHost: @unchecked Sendable {
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        guard rc == 0 else { close(s); return false }
-        var tv = timeval(tv_sec: 60, tv_usec: 0)
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        fd = s
-        pending = Data()
-        return true
+        guard rc == 0 else { let e = errno; close(s); errno = e; return nil }
+        return s
     }
 
     func disconnect() { if fd >= 0 { close(fd) }; fd = -1 }
@@ -155,22 +182,18 @@ final class SimlessUIHost: @unchecked Sendable {
         terminate()
         var launchEnv: [String: String] = [:]
         for (k, v) in env where k.hasPrefix("SIMLESS_HOST_ENV_") { launchEnv[String(k.dropFirst("SIMLESS_HOST_ENV_".count))] = v }
-        for (k, v) in environment { launchEnv[k] = v }
+        // A test's own variables, but never in place of those that isolate the app.
+        for (k, v) in environment where k != "DYLD_INSERT_LIBRARIES" && k != "SIMLESS_NATIVE" && !k.hasPrefix("SIMLESS_ISOLATE") { launchEnv[k] = v }
         launchEnv["SIMLESS_RUNTIME_PORT"] = String(port)
         launchEnv["SIMLESS_UI"] = "1"
         launchEnv["SIMLESS_UI_CANVAS"] = env["SIMLESS_UI_CANVAS"] ?? "402,874,62,34"
         launchEnv["SIMLESS_UI_ORIENTATION"] = orientation.isLandscape ? "landscape" : "portrait"
         if appearance != .unspecified { launchEnv["SIMLESS_UI_APPEARANCE"] = String(appearance.rawValue) }
-        var cmd = ["-g", "-j"]
         if let log = env["SIMLESS_UI_LOG"] {
-            // `open` fails with "No such file or directory" when the log's folder is gone.
             try? FileManager.default.createDirectory(atPath: (log as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            cmd += ["--stderr", log, "--stdout", log]
         }
-        for (k, v) in launchEnv.sorted(by: { $0.key < $1.key }) { cmd += ["--env", "\(k)=\(v)"] }
-        cmd.append(appPath)
-        if !arguments.isEmpty { cmd += ["--args"] + arguments }
         func exec() -> String? {
+            if let refused = askSimless("") { return refused }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: executable)
             p.arguments = arguments
@@ -190,19 +213,15 @@ final class SimlessUIHost: @unchecked Sendable {
             }
             do { try p.run() } catch { return "\(error)" }
             child = p
+            if let refused = askSimless(String(p.processIdentifier)) {
+                kill(p.processIdentifier, SIGKILL)
+                return refused
+            }
             return nil
         }
         func open() -> String? {
-            if !executable.isEmpty { return exec() }
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            p.arguments = cmd
-            let errPipe = Pipe()
-            p.standardError = errPipe
-            p.standardOutput = errPipe
-            do { try p.run() } catch { return "\(error)" }
-            p.waitUntilExit()
-            return p.terminationStatus == 0 ? nil : String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            // `open` would start the app outside this runner's sandbox.
+            executable.isEmpty ? "simless named no executable to start" : exec()
         }
         // simless checks every slot's install before a run, so a failure here is rare.
         let failure = open()
@@ -213,6 +232,23 @@ final class SimlessUIHost: @unchecked Sendable {
             Thread.sleep(forTimeInterval: 0.05)
         }
         return "the app didn't show its first screen within \(Int(60 * timeScale)) s"
+    }
+
+    private var questions = 0
+
+    /// Asks simless whether the app may start (an empty question), or whether the
+    /// process it became is isolated (its id): LaunchGuard.swift. Nil is yes.
+    private func askSimless(_ question: String) -> String? {
+        guard let desk = env["SIMLESS_UI_LAUNCH_DESK"] else { return "simless gave the runner nobody to ask" }
+        questions += 1
+        let name = "\(desk)/\(getpid())-\(questions)"
+        do { try question.write(toFile: name + ".ask", atomically: true, encoding: .utf8) } catch { return "could not write in \(desk): \(error)" }
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline {
+            if let answer = try? String(contentsOfFile: name + ".answer", encoding: .utf8) { return answer.isEmpty ? nil : answer }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return "simless did not answer within 30 s whether the app may \(question.isEmpty ? "start" : "run")"
     }
 
     // MARK: Snapshots
@@ -241,12 +277,17 @@ final class SimlessUIHost: @unchecked Sendable {
         return snapshot
     }
 
+    /// Waits until the app is idle.
+    func settle() {
+        _ = call(["cmd": "ui.idle", "timeout": 2.0 * timeScale])
+        dirty = true
+    }
+
     /// Runs an action in the app, then waits for it to settle.
     @discardableResult
     func act(_ request: [String: Any]) -> [String: Any]? {
         let r = call(request)
-        dirty = true
-        _ = call(["cmd": "ui.idle", "timeout": 2.0 * timeScale])
+        settle()
         return r
     }
 }
@@ -267,6 +308,8 @@ struct Node {
     let selected: Bool
     let focused: Bool
     let hittable: Bool
+    /// Where a finger reaches the element: its middle, or the middle of what shows of it.
+    let hitPoint: CGPoint
 
     init(_ index: Int, _ d: [String: Any]) {
         self.index = index
@@ -285,6 +328,8 @@ struct Node {
         selected = d["selected"] as? Bool ?? false
         focused = d["focused"] as? Bool ?? false
         hittable = d["hittable"] as? Bool ?? false
+        let h = (d["hit"] as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []
+        hitPoint = h.count == 2 ? CGPoint(x: h[0], y: h[1]) : CGPoint(x: frame.midX, y: frame.midY)
     }
 }
 
@@ -424,7 +469,7 @@ class XCUIElement: NSObject, @unchecked Sendable {
 
     /// How this element is found: a query and which of its matches.
     let query: XCUIElementQuery?
-    let position: Int?       // nil: first match
+    let position: Int?       // nil: the only match (acting on it or reading it fails when there are several)
     var host: SimlessUIHost { .shared }
 
     init(query: XCUIElementQuery?, position: Int?) {
@@ -434,6 +479,29 @@ class XCUIElement: NSObject, @unchecked Sendable {
 
     /// The node this element currently resolves to, if any.
     func resolve() -> Node? { resolve(in: host.tree()) }
+
+    /// The query in words, for a failure.
+    private var described: String { "\(query.map { "\($0)" } ?? "the query")\(position.map { $0 == 0 ? " (first match)" : " at index \($0)" } ?? "")" }
+
+    /// Fails the test, as XCUITest does, when the element isn't bound to one of several matches.
+    private func isAmbiguous(_ what: String) -> Bool {
+        guard position == nil, let query, case let matches = query.matches(), matches.count > 1 else { return false }
+        let tree = host.tree()
+        XCTFail("\(what): multiple matching elements found for \(described). XCUITest needs exactly one; use firstMatch or a narrower query.\n"
+            + matches.prefix(5).map { XCUIElementQuery.describe($0, in: tree).trimmingCharacters(in: .whitespaces) }.joined(separator: "\n"))
+        return true
+    }
+
+    /// The node to read an attribute from. XCUITest looks for a missing element a
+    /// few times and then fails the test: it has no attributes to give.
+    private func read(_ what: String) -> Node? {
+        if resolve() == nil { _ = waitForExistence(timeout: 3) }
+        guard let n = resolve() else {
+            XCTFail("\(what): no matches found for \(described)\(host.isRunning ? "" : " (the app isn't running)")")
+            return nil
+        }
+        return isAmbiguous(what) ? nil : n
+    }
 
     /// The node this element resolves to in this tree, if any.
     func resolve(in tree: [Node]) -> Node? {
@@ -446,17 +514,20 @@ class XCUIElement: NSObject, @unchecked Sendable {
     // MARK: Attributes
 
     @objc var exists: Bool { resolve() != nil }
-    var isHittable: Bool { resolve()?.hittable ?? false }
-    @objc var label: String { resolve()?.label ?? "" }
-    @objc var identifier: String { resolve()?.identifier ?? "" }
-    @objc var title: String { resolve()?.title ?? "" }
-    @objc var value: Any? { resolve()?.value }
-    @objc var placeholderValue: String? { resolve()?.placeholder }
-    var frame: CGRect { resolve()?.frame ?? .zero }
-    var isSelected: Bool { resolve()?.selected ?? false }
-    var isEnabled: Bool { resolve()?.enabled ?? false }
-    var hasFocus: Bool { resolve()?.focused ?? false }
-    var elementType: ElementType { resolve()?.type ?? .any }
+    var isHittable: Bool {
+        guard let n = resolve(), !isAmbiguous("isHittable") else { return false }
+        return n.hittable
+    }
+    @objc var label: String { read("label")?.label ?? "" }
+    @objc var identifier: String { read("identifier")?.identifier ?? "" }
+    @objc var title: String { read("title")?.title ?? "" }
+    @objc var value: Any? { read("value")?.value }
+    @objc var placeholderValue: String? { read("placeholderValue")?.placeholder }
+    var frame: CGRect { read("frame")?.frame ?? .zero }
+    var isSelected: Bool { read("isSelected")?.selected ?? false }
+    var isEnabled: Bool { read("isEnabled")?.enabled ?? false }
+    var hasFocus: Bool { read("hasFocus")?.focused ?? false }
+    var elementType: ElementType { read("elementType")?.type ?? .any }
     var horizontalSizeClass: SizeClass { host.canvas.first.map { $0 < 600 ? .compact : .regular } ?? .unspecified }
     var verticalSizeClass: SizeClass { .regular }
     // Predicate keys (NSPredicate reads these through KVC).
@@ -465,7 +536,12 @@ class XCUIElement: NSObject, @unchecked Sendable {
     @objc var hittable: Bool { isHittable }
     @objc var elementTypeRaw: UInt { elementType.rawValue }
 
+    /// What a predicate reads. An expectation polls it, so an element that isn't
+    /// there yet has no value and doesn't fail the test.
     override func value(forKey key: String) -> Any? {
+        guard key == "exists" || key == "debugDescription" || resolve() != nil else {
+            return ["isHittable", "hittable"].contains(key) ? false : nil
+        }
         switch key {
         case "elementType": return NSNumber(value: elementType.rawValue)
         case "isEnabled": return isEnabled
@@ -508,12 +584,14 @@ class XCUIElement: NSObject, @unchecked Sendable {
     @MainActor @preconcurrency
     func wait<V: Equatable>(for keyPath: KeyPath<XCUIElement, V>, toEqual expectedValue: V, timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout * host.timeScale)
+        // An element that isn't there has nothing to compare, except that it doesn't exist.
+        func matches() -> Bool { (keyPath == \XCUIElement.exists || resolve() != nil) && self[keyPath: keyPath] == expectedValue }
         repeat {
-            if self[keyPath: keyPath] == expectedValue { return true }
+            if matches() { return true }
             Thread.sleep(forTimeInterval: 0.05)
             host.dirty = true
         } while Date() < deadline
-        return self[keyPath: keyPath] == expectedValue
+        return matches()
     }
 
     // MARK: Actions
@@ -527,64 +605,84 @@ class XCUIElement: NSObject, @unchecked Sendable {
                 XCTFail("\(what): the app isn't running, it quit or crashed (its log: \(host.env["SIMLESS_UI_LOG"] ?? "the host log"))")
                 return nil
             }
-            XCTFail("\(what): no element matches \(query.map { "\($0)" } ?? "the query")\(position.map { " at index \($0)" } ?? "")")
+            XCTFail("\(what): no element matches \(described)")
             return nil
         }
-        // A first match with no size (a menu Picker's options, kept for
-        // queries) can't take a touch; an open menu's row of the same name can.
-        if (position ?? 0) == 0, n.frame.isEmpty, let shown = query?.matches().first(where: { $0.hittable && !$0.frame.isEmpty }) {
-            return shown
+        return isAmbiguous(what) ? nil : n
+    }
+
+    /// Does an action in the app, and fails the test when the app didn't do it.
+    private func perform(_ what: String, _ request: [String: Any]) { check(what, host.act(request)) }
+
+    private func check(_ what: String, _ r: [String: Any]?) {
+        guard r?["ok"] as? Bool != true else { return }
+        XCTFail("\(what) on \(described): \(r?["error"] as? String ?? (host.isRunning ? "the app didn't answer" : "the app quit or crashed (its log: \(host.env["SIMLESS_UI_LOG"] ?? "the host log"))"))")
+    }
+
+    /// The element to touch, scrolled into view if needed. Like XCUITest, waits until the app is idle first, and
+    /// fails the test when a finger can't reach the element: it's outside the screen, or something covers it.
+    private func hitTarget(_ what: String) -> Node? {
+        host.settle()
+        guard var n = target(what) else { return nil }
+        if !n.hittable {
+            host.act(["cmd": "ui.scrollToVisible", "ref": n.ref, "generation": host.generation])
+            guard let again = target(what) else { return nil }
+            n = again
+        }
+        guard n.hittable else {
+            XCTFail("\(what): not hittable: \(XCUIElementQuery.describe(n, in: host.tree()).trimmingCharacters(in: .whitespaces))")
+            return nil
         }
         return n
     }
 
-    /// Scrolls the element into view if it's in a scroll view and not
-    /// hittable, like XCUITest does before a tap.
-    private func hitPoint(_ what: String) -> CGPoint? {
-        guard var n = target(what) else { return nil }
-        if !n.hittable {
-            host.act(["cmd": "ui.scrollToVisible", "ref": n.ref, "generation": host.generation])
-            if let again = resolve() { n = again }
+    private func touch(_ what: String, _ more: [String: Any] = [:]) {
+        var r: [String: Any]?
+        for _ in 0..<3 {
+            guard let n = hitTarget(what) else { return }
+            r = host.act(["cmd": "ui.tap", "x": n.hitPoint.x, "y": n.hitPoint.y, "ref": n.ref, "generation": host.generation, "reach": true].merging(more) { $1 })
+            // It moved away just before the touch, so nothing was touched: look for it again.
+            if r?["moved"] as? Bool != true { break }
         }
-        return CGPoint(x: n.frame.midX, y: n.frame.midY)
+        check(what, r)
     }
 
-    func tap() {
-        guard let p = hitPoint("tap") else { return }
-        var req: [String: Any] = ["cmd": "ui.tap", "x": p.x, "y": p.y]
-        if let n = resolve() { req["ref"] = n.ref; req["generation"] = host.generation }
-        host.act(req)
-    }
+    func tap() { touch("tap") }
+    func doubleTap() { touch("doubleTap", ["count": 2]) }
+    func press(forDuration duration: TimeInterval) { touch("press", ["duration": duration]) }
 
-    func doubleTap() {
-        guard let p = hitPoint("doubleTap") else { return }
-        host.act(["cmd": "ui.tap", "x": p.x, "y": p.y, "count": 2])
-    }
-
-    func twoFingerTap() { tap() }
-
-    func press(forDuration duration: TimeInterval) {
-        guard let p = hitPoint("press") else { return }
-        var req: [String: Any] = ["cmd": "ui.tap", "x": p.x, "y": p.y, "duration": duration]
-        if let n = resolve() { req["ref"] = n.ref; req["generation"] = host.generation }
-        host.act(req)
-    }
+    func twoFingerTap() { XCTFail("twoFingerTap: simless has one finger; this test needs the simulator") }
 
     func press(forDuration duration: TimeInterval, thenDragTo other: XCUIElement) {
-        guard let p = hitPoint("press"), let o = other.target("drag target") else { return }
-        host.act(["cmd": "ui.drag", "from": [p.x, p.y], "to": [o.frame.midX, o.frame.midY], "press": duration, "velocity": 1000])
+        guard let n = hitTarget("press"), let o = other.target("drag target") else { return }
+        perform("press and drag", ["cmd": "ui.drag", "from": [n.hitPoint.x, n.hitPoint.y], "to": [o.hitPoint.x, o.hitPoint.y], "press": duration, "velocity": 1000])
     }
 
+    /// The element, or one inside it, has to have keyboard focus: XCUITest doesn't tap it first.
     func typeText(_ text: String) {
-        if let n = resolve(), !n.focused, n.type == .textField || n.type == .secureTextField || n.type == .textView || n.type == .searchField {
-            tap()
+        host.settle()
+        guard target("typeText") != nil else { return }
+        func focused() -> Bool {
+            let tree = host.tree()
+            guard let n = resolve(in: tree) else { return false }
+            return n.focused || tree.contains { $0.focused && (n.type == .application || XCUIElementQuery.isDescendant($0, of: n.index, in: tree)) }
         }
-        host.act(["cmd": "ui.type", "text": text])
+        // Focus an app gives a field as its screen appears can come a moment later.
+        let deadline = Date().addingTimeInterval(1)
+        while !focused() {
+            guard Date() < deadline else {
+                XCTFail("typeText: neither \(described) nor any descendant has keyboard focus")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+            host.dirty = true
+        }
+        perform("typeText", ["cmd": "ui.type", "text": text])
     }
 
     private func swipe(_ dx: CGFloat, _ dy: CGFloat, _ velocity: XCUIGestureVelocity) {
-        guard let n = target("swipe") else { return }
-        host.act(["cmd": "ui.swipe", "x": n.frame.midX, "y": n.frame.midY, "dx": dx, "dy": dy,
+        guard let n = hitTarget("swipe") else { return }
+        perform("swipe", ["cmd": "ui.swipe", "x": n.hitPoint.x, "y": n.hitPoint.y, "dx": dx, "dy": dy,
                   "width": n.frame.width, "height": n.frame.height, "velocity": velocity.rawValue])
     }
 
@@ -597,8 +695,9 @@ class XCUIElement: NSObject, @unchecked Sendable {
     func swipeLeft(velocity: XCUIGestureVelocity) { swipe(-1, 0, velocity) }
     func swipeRight(velocity: XCUIGestureVelocity) { swipe(1, 0, velocity) }
 
-    func pinch(withScale scale: CGFloat, velocity: CGFloat) {}
-    func rotate(_ rotation: CGFloat, withVelocity velocity: CGFloat) {}
+    // Two fingers: a test that needs them must not pass here without the gesture.
+    func pinch(withScale scale: CGFloat, velocity: CGFloat) { XCTFail("pinch: simless has one finger; this test needs the simulator") }
+    func rotate(_ rotation: CGFloat, withVelocity velocity: CGFloat) { XCTFail("rotate: simless has one finger; this test needs the simulator") }
 
     func adjust(toPickerWheelValue value: String) {
         guard let n = target("adjust") else { return }
@@ -608,7 +707,7 @@ class XCUIElement: NSObject, @unchecked Sendable {
 
     func adjust(toNormalizedSliderPosition position: CGFloat) {
         guard let n = target("adjust") else { return }
-        host.act(["cmd": "ui.slider", "ref": n.ref, "generation": host.generation, "position": position])
+        perform("adjust", ["cmd": "ui.slider", "ref": n.ref, "generation": host.generation, "position": position])
     }
 
     var normalizedSliderPosition: CGFloat { (value as? String).flatMap { Double($0.replacingOccurrences(of: "%", with: "")) }.map { CGFloat($0 / 100) } ?? 0 }
@@ -623,8 +722,8 @@ class XCUIElement: NSObject, @unchecked Sendable {
 
     // MARK: Queries
 
-    /// An element is its own first match.
-    var firstMatch: XCUIElement { self }
+    /// The first of the element's matches, which is never ambiguous.
+    var firstMatch: XCUIElement { position == nil && query != nil ? XCUIElement(query: query, position: 0) : self }
 
     func descendants(matching type: ElementType) -> XCUIElementQuery {
         XCUIElementQuery(parent: self, step: .descendants(type))
@@ -699,20 +798,19 @@ final class XCUICoordinate: NSObject, @unchecked Sendable {
         XCUICoordinate(element: element, normalized: normalized, offset: CGVector(dx: offset.dx + vector.dx, dy: offset.dy + vector.dy))
     }
 
-    func tap() {
-        let p = screenPoint
-        SimlessUIHost.shared.act(["cmd": "ui.tap", "x": p.x, "y": p.y])
+    private func perform(_ what: String, _ request: [String: Any]) {
+        let r = SimlessUIHost.shared.act(request)
+        if r?["ok"] as? Bool != true { XCTFail("\(what) at a coordinate: \(r?["error"] as? String ?? "the app didn't answer")") }
     }
 
-    func doubleTap() {
+    private func touch(_ what: String, _ more: [String: Any] = [:]) {
         let p = screenPoint
-        SimlessUIHost.shared.act(["cmd": "ui.tap", "x": p.x, "y": p.y, "count": 2])
+        perform(what, ["cmd": "ui.tap", "x": p.x, "y": p.y].merging(more) { $1 })
     }
 
-    func press(forDuration duration: TimeInterval) {
-        let p = screenPoint
-        SimlessUIHost.shared.act(["cmd": "ui.tap", "x": p.x, "y": p.y, "duration": duration])
-    }
+    func tap() { touch("tap") }
+    func doubleTap() { touch("doubleTap", ["count": 2]) }
+    func press(forDuration duration: TimeInterval) { touch("press", ["duration": duration]) }
 
     func press(forDuration duration: TimeInterval, thenDragTo other: XCUICoordinate) {
         press(forDuration: duration, thenDragTo: other, withVelocity: .default, thenHoldForDuration: 0)
@@ -721,8 +819,7 @@ final class XCUICoordinate: NSObject, @unchecked Sendable {
     func press(forDuration duration: TimeInterval, thenDragTo other: XCUICoordinate,
                withVelocity velocity: XCUIGestureVelocity, thenHoldForDuration hold: TimeInterval) {
         let a = screenPoint, b = other.screenPoint
-        SimlessUIHost.shared.act(["cmd": "ui.drag", "from": [a.x, a.y], "to": [b.x, b.y], "press": duration,
-                                  "velocity": velocity.rawValue, "hold": hold])
+        perform("press and drag", ["cmd": "ui.drag", "from": [a.x, a.y], "to": [b.x, b.y], "press": duration, "velocity": velocity.rawValue, "hold": hold])
     }
 }
 
@@ -824,7 +921,7 @@ class XCUIElementQuery: NSObject, @unchecked Sendable {
 
     @objc var count: Int { matches().count }
     var element: XCUIElement { XCUIElement(query: self, position: nil) }
-    var firstMatch: XCUIElement { XCUIElement(query: self, position: nil) }
+    var firstMatch: XCUIElement { XCUIElement(query: self, position: 0) }
     func element(boundBy index: Int) -> XCUIElement { XCUIElement(query: self, position: index) }
     var allElementsBoundByIndex: [XCUIElement] { (0..<count).map { element(boundBy: $0) } }
     var allElementsBoundByAccessibilityElement: [XCUIElement] { allElementsBoundByIndex }

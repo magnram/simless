@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 
@@ -18,6 +19,7 @@ final class LineClient {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
         guard rc == 0 else { close(fd); throw SimlessError("host not reachable on port \(port)") }
+        failOnClosedPeer()
         setTimeout(timeout)
     }
 
@@ -36,10 +38,17 @@ final class LineClient {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         guard rc == 0 else { close(fd); throw SimlessError("agent not reachable at \(unixPath)") }
+        failOnClosedPeer()
         setTimeout(timeout)
     }
 
     deinit { close(fd) }
+
+    /// Writing to a host that went away throws "write failed"; without this it ends simless (SIGPIPE).
+    private func failOnClosedPeer() {
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    }
 
     func setTimeout(_ seconds: Double) {
         var tv = timeval(tv_sec: Int(seconds), tv_usec: Int32((seconds - Double(Int(seconds))) * 1e6))
@@ -115,6 +124,21 @@ extension LineClient {
 
 extension SlotRecord {
     func client(timeout: Double = 15) throws -> LineClient { try LineClient(port: port, timeout: timeout) }
+
+    /// The connection to a host driven by SimlessRuntime (a test or UI host): a
+    /// native one through its Unix socket, which macOS doesn't close under it.
+    func runtimeClient(timeout: Double = 15) throws -> LineClient {
+        if Native.isNative(self), let path = Native.runtimeSocket(self) {
+            // Fork: the host makes the socket, and could make a link to another program's instead.
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK else { throw SimlessError("\(slotID) has no socket") }
+            return try LineClient(unixPath: path, timeout: timeout)
+        }
+        return try LineClient(port: port, timeout: timeout)
+    }
+
+    /// Fork: whether a host of this slot takes connections.
+    var answers: Bool { (try? kind == nil ? client(timeout: 1) : runtimeClient(timeout: 1)) != nil }
 
     /// stats from the host, or nil when it isn't running.
     func stats() -> [String: Any]? {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import Foundation
 import ObjectiveC
@@ -32,6 +33,7 @@ enum Idiom {
 
     static func install(windows: Bool) {
         guard ProcessInfo.processInfo.isiOSAppOnMac else { return }
+        Look.install()
         keepParentIdiom()
         guard windows else { return }
         let mac = UIDevice.current.userInterfaceIdiom

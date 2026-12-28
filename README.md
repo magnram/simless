@@ -1,3 +1,16 @@
+> **This is a modified, independent version of [abacusai/simless](https://github.com/abacusai/simless)**, based on its commit `b930130`.
+> It is not made, reviewed, supported or approved by Abacus.AI. Do not send them questions or bug reports about it.
+>
+> What is different:
+>
+> - **Every host is isolated.** The app writes only its own data and has no network. simless asks the kernel about it, and starts nothing without it. The signed `dfi` mode is gone.
+> - **Starts are checked.** simless reads the app's LaunchServices record before each start, because a bad one can crash the macOS service UIKitSystem. If that service crashes, every simless stops until a person removes a stop file.
+> - **UI tests fail where XCUITest fails**, for example on a tap on something that is covered.
+> - **Pictures and layout are closer to an iPhone's**: text, colors, 3x, status bar, keyboard and tab bar. Phone screens get the phone idiom.
+> - **New:** `simless frames` (pictures of an animation) and [`compare/`](compare/README.md) (the same tests in simless and in the simulator).
+>
+> [CHANGELOG.md](CHANGELOG.md) has the full list. The speed and memory numbers below are the original project's, measured before these changes.
+
 <div align="center">
 
 # simless
@@ -5,7 +18,6 @@
 **Check SwiftUI screens and run your iOS tests without the iOS Simulator.**<br>
 Built for AI coding agents, fast enough for CI, and nothing to set up beyond Xcode.
 
-[![CI](https://github.com/abacusai/simless/actions/workflows/ci.yml/badge.svg)](https://github.com/abacusai/simless/actions/workflows/ci.yml)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-macOS%2015%2B-black?logo=apple)
 ![Xcode 26+](https://img.shields.io/badge/Xcode-26%2B-147EFB?logo=xcode&logoColor=white)
 ![Swift 5 and 6](https://img.shields.io/badge/Swift-5%20%7C%206-F05138?logo=swift&logoColor=white)
@@ -22,7 +34,7 @@ simless runs your real iOS app natively on a Mac, as an invisible host. An agent
 ```
 $ simless render Settings --png out/
 Settings · light · iphone 402×874 · 131 ms
-  traits: compact/regular size class, idiom pad, safe area top 62 bottom 34
+  traits: compact/regular size class, idiom phone, safe area top 62 bottom 34
   switch  "Push notifications" = "1"  @16,208.5 370×58
   switch  "Weekly summary" = "0"  @16,266.5 370×58
   button  "Theme, System"  @32,397.5 338×34.5
@@ -60,7 +72,7 @@ The agent reads the tree on the left, about 150 tokens per screen. The PNG on th
 
 ```sh
 # Install (once per machine)
-git clone https://github.com/abacusai/simless && cd simless
+git clone https://github.com/magnram/simless && cd simless
 swift build -c release
 ln -s "$PWD/.build/release/simless" ~/.local/bin/simless    # any directory on your PATH
 simless skill install                                       # optional: the Claude Code skill
@@ -179,7 +191,7 @@ simless up [--no-tests] [--json]  build, prepare this worktree's host, start it,
       [--strict]                  exit 1 when a #Preview or the App is left out or the previews don't load
 simless render <fixture|all>      accessibility tree + issues
       [--dark] [--device iphone|iphone-small|iphone-max|ipad] [--matrix] [--png <file|dir>] [--json]
-      [--locale <lang>] [--text-size xs…xxxl|ax1…ax5] [--idiom phone] [--settle <ms>]
+      [--locale <lang>] [--text-size xs…xxxl|ax1…ax5] [--idiom phone|pad] [--settle <ms>]
 simless start                     start this worktree's installed host if it's stopped, without a build, and print
                                   {"slot","port","dir"} as JSON (`simless up` installs it first)
 simless current                   whether the last build is the files on disk, as JSON; exit 1 when it isn't
@@ -197,7 +209,7 @@ simless test ui [Target/Class/method...]   your XCUITest UI tests, without a sim
       [--jobs <hosts>] [--device iphone|ipad|iphone,ipad] [--timeout <seconds per test>]
 simless test --simulator-only     the tests marked as needing a simulator, and the xcodebuild command for them
 simless calibrate [fixture]       compare renders with an iOS Simulator (boots one, run once per app)
-      [--dark] [--png <dir>] [--runtime <iOS version>] [--sim-device <name>] [--idiom phone] [--settle <ms>]
+      [--dark] [--png <dir>] [--runtime <iOS version>] [--sim-device <name>] [--idiom phone|pad] [--settle <ms>]
 simless status [--json]           hosts, test runs going on and their share of the Mac, disk use
 simless doctor [--json]           whether this Mac can run simless (macOS, Xcode, iOS SDK, disk), exit 1 if not
 simless down [--all]              stop this worktree's hosts, test and UI hosts included (--all: every worktree's,
@@ -254,7 +266,7 @@ Edits are told by content: a sync that deletes the sources and untars them again
 
 ## In CI
 
-simless needs nothing on the runner but Xcode, so a GitHub-hosted macOS runner works as it is. This repository's own CI runs the demo app end to end that way.
+simless needs nothing on the runner but Xcode, so a GitHub-hosted macOS runner works as it is. The original project's CI runs the demo app end to end that way.
 
 ```yaml
 jobs:
@@ -264,7 +276,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install simless
         run: |
-          git clone --depth 1 https://github.com/abacusai/simless "$RUNNER_TEMP/simless"
+          git clone --depth 1 https://github.com/magnram/simless "$RUNNER_TEMP/simless"
           swift build -c release --package-path "$RUNNER_TEMP/simless"
           echo "$RUNNER_TEMP/simless/.build/release" >> "$GITHUB_PATH"
       - run: simless up
@@ -347,11 +359,11 @@ What can't run here runs in a simulator: `simless test --simulator-only` prints 
     "uiDevices": { "ipad": ["AppUITests/IPadLayoutUITests"] }
   },
   "calibrate": { "runtime": "26.5", "device": "iPhone 17 Pro" },
-  "idiom": "phone",
+  "idiom": "pad",
   "embeddedBundles": true,
   "mode": "native",
   "settle": 0,
-  "isolate": false,
+  "isolate": true,
   "network": { "allow": ["cdn.example.com"], "stub": { "https://api.example.com/config*": "Fixtures/config.json" } }
 }
 ```
@@ -370,15 +382,15 @@ What can't run here runs in a simulator: `simless test --simulator-only` prints 
 - `tests.uiSources`: a UI test target's source folder, relative to the repository. simless reads a UI test target's sources from the project file: its synchronized folders and the files of its Sources build phase. Set this only when those hold none of its files.
 - `tests.uiDevices`: more devices for `simless test ui`, each with the tests that run on it (`[]` for all of them). The device in `device` runs every UI test.
 - `calibrate.runtime` and `calibrate.device`: the simulator `simless calibrate` compares against and the simulator-only command runs on (default: the newest runtime, iPhone 17 Pro).
-- `idiom`: `"phone"` or `"pad"` for phone canvases. The default is the phone idiom for an iPhone-only app and the iPad idiom otherwise (see [Known differences](#known-differences-from-an-iphone)).
+- `idiom`: `"phone"` or `"pad"` for phone canvases. The default is the phone idiom, except in an app for iPad only (see [Known differences](#known-differences-from-an-iphone)).
 - `embeddedBundles`: `false` removes app extensions and the watch app from the slot.
-- `mode`: `"native"` (the default) runs the app unsigned. `"dfi"` runs it as a signed "Designed for iPad" install in the app sandbox, which needs a certificate and the team's wildcard development profile. `SIMLESS_MODE=dfi` does the same for one command. `SIMLESS_TEAM`, then `"team"` here, then the project's `DEVELOPMENT_TEAM` pick the team it signs with.
+- `mode`: `"native"`, the only one. simless refuses `"dfi"` (a signed "Designed for iPad" install), because it can't isolate such a host. Sections below that describe it are the original project's.
 - `settle`: milliseconds each render gives the screen for its async work (`.task`, loads) before the tree is read, like `--settle`. Default 0, because a fixture that injects its data needs none.
 - `compilationCache`: where Xcode's compilation cache lives. `"shared"` (the default) is one cache for every worktree, so a new worktree's first build reuses what the others compiled. Builds hold a shared lock on it and simless never deletes it while one does (it skips the cleanup and says so). `"worktree"` gives each worktree its own cache in its build folder, `"off"` turns the cache off (every build is then incremental on the last). `SIMLESS_COMPILATION_CACHE=shared|worktree|off` wins over this. If a build in the shared cache crashes Xcode's build service ("The Xcode build system has crashed"), simless builds that worktree again with its own cache and keeps to it until `simless clean`.
 - `previews`: `false` turns off the fixtures from `#Preview` blocks and `root`. They're on by default.
 - `hostIdleMinutes`, `standbyIdleMinutes` and `diskLimitGB`: see [Many agents, one Mac](#many-agents-one-mac). The environment variables win, for a machine's own policy.
 - `network`: render hosts get no network by default. A request through `URLSession` (any configuration) or `NSURLConnection` fails with `URLError.notConnectedToInternet`, except to loopback, and each render after new ones says `network: blocked 6 requests: api.example.com (/v1/user, /v1/events); …` (once per request, per host). `allow` lists hosts or URLs that may go through, as globs (`"api.example.com"`, `"*.example.com"`, `"https://example.com/v1/*"`). `stub` serves a file (relative to the repository) for matching URLs, with status 200. `"block": false`, or `SIMLESS_NETWORK=allow` for one command, turns it off. Unit and UI test hosts keep the network, since tests can depend on it; `"tests": true` blocks it there too. WKWebView content and code that opens its own sockets (Network.framework, gRPC) aren't covered.
-- `isolate`: `true` (or `SIMLESS_ISOLATE=1`) puts every native host in a sandbox of its own, for machines that build many projects as one user. The app's code can then write only into its slot, read only its worktree and build folder in the user's home, and can't connect to other simless hosts. Frameworks, Xcode and the network work as before, and so do renders and tests: the demo's 48 renders, unit and UI tests came out the same.
+- `isolate`: every host runs in a sandbox of its own. `false` here, or `SIMLESS_ISOLATE` with another value than 1, is an error. The app's code can then write only its own data in its slot, save preferences only under its slot's id, and read only its slot, worktree, build folder and local packages in the user's home. It has no network at all, not even DNS or loopback, so tests that need a server fail. Frameworks and Xcode work as before. [docs/architecture.md](docs/architecture.md) lists what is closed.
 
 </details>
 
@@ -387,6 +399,8 @@ What can't run here runs in a simulator: `simless test --simulator-only` prints 
 Agents often work in parallel worktrees. Each worktree has its own hosts, slots and build folder, so runs never share state or pick each other's hosts. Test runs going on at the same time share the Mac's cores: a run that starts while another is going uses half of them (fewer hosts, fewer tests at once), with three runs a third, and so on, so nobody gets slowed into timeouts. `simless status` lists the runs going on and the share each gets.
 
 simless also cleans up after itself, so nothing piles up between runs or after a worktree is gone. `simless status` shows what's running and what's on disk, by worktree, and `simless clean --all` removes everything simless created.
+
+If macOS's UIKitSystem service crashes while simless runs, every simless stops its hosts and leaves `~/Library/Caches/simless/STOPPED`. No simless starts a host while that file is there. The file says what crashed and what to look at. A person removes it, simless never does.
 
 <details>
 <summary><b>What gets cleaned up, and when</b></summary>
@@ -420,7 +434,7 @@ simless also cleans up after itself, so nothing piles up between runs or after a
 What simless does to stay accurate:
 
 - **Hot reload patches more than the edited files.** It also patches every view between the fixture you render and the edit, including views in local Swift packages, so a parent view never renders a stale subview. With `--render X` it only patches X's way to the edit: other fixtures that reach the edited view are listed as stale until the next full build, and `simless render` notes it on them. A store or model that merely names a view doesn't count as rendering it. Edits it can't trace safely (an extension of a type outside your sources, an internal or public top-level function) and patches that mix modules with different compiler settings fall back to a full build automatically. `simless reload --dry-run` shows what a reload would patch.
-- **Phone canvases get phone size classes.** That means compact width and the device's safe areas (notch, home indicator). The idiom stays iPad on the Mac unless you pass `--idiom phone`. Every render prints the traits the view saw.
+- **Phone canvases get a phone's traits.** That means compact width, the phone idiom and the device's safe areas (notch, home indicator). Every render prints the traits the view saw.
 - **`simless calibrate` compares against a real simulator.** It renders every fixture on the Mac and in one iOS Simulator, and reports any element or frame that differs by more than 2 pt.
 
 ### Known differences from an iPhone
@@ -430,14 +444,14 @@ What simless does to stay accurate:
 
 <br>
 
-- **The idiom.** An iPhone-only app (`TARGETED_DEVICE_FAMILY = 1`) renders phone canvases with the phone idiom, as on an iPhone. Others keep the Mac's iPad idiom unless you pass `--idiom phone` (or set `"idiom": "phone"` or `"pad"`). Under the iPad idiom, code that checks the trait collection's `userInterfaceIdiom` takes its iPad branch, and controls get iPad metrics. Renders print the traits the view saw. SwiftUI's `Stepper` crashes on the Mac under the phone idiom (its default style resolves to itself until the stack overflows, see [findings](docs/findings.md#rendering-on-the-mac)), so a screen that shows one renders with the iPad idiom and says so. simless finds out from rendering the screen with the iPad idiom once per build. Under the phone idiom, `UIDevice.current.userInterfaceIdiom` reports `.phone` too. Under the iPad idiom it reports `.pad`.
-- **Text renders 2 to 4% wider.** Usually lines break the same way, but long or centered text can need an extra line. Treat exact line breaks and truncation as unverified until calibration shows they match.
+- **The idiom.** Phone canvases render with the phone idiom, as on an iPhone, unless the app is for iPad only or you pass `--idiom pad` (or set `"idiom": "pad"`). SwiftUI's `Stepper` crashes on the Mac under the phone idiom (its default style resolves to itself until the stack overflows, see [findings](docs/findings.md#rendering-on-the-mac)), so a screen that shows one renders with the iPad idiom and says so. simless finds out from rendering the screen with the iPad idiom once per build. Under the phone idiom, `UIDevice.current.userInterfaceIdiom` reports `.phone` too. Under the iPad idiom it reports `.pad`.
+- **Text has an iPhone's width, line height and weight.** simless gives the system font iOS's letter spacing and line metrics and turns the Mac's font smoothing off. On three screens of one app, nothing sat more than 0.3 pt from its place on an iPhone. `SIMLESS_IOS_FONTS=0` turns it off.
 - **Platform rows are taller.** `List` rows came out 2 pt taller and `Form` toggle rows 6 pt taller, so content below them sits lower.
-- **Colors.** Renders use the app's accent color, or iOS blue when it has none, and iOS green for switches that are on, not the Mac's accent color. Other system colors can still differ from an iPhone's, which an accessibility tree can't show.
+- **Colors are iOS's.** The label, background, separator and gray colors have iOS's values in light and dark mode, and a switch without a tint is green. Hosts are light unless something asks for dark, whatever the Mac is set to. With increased contrast the Mac's colors stay. `SIMLESS_IOS_LOOK=0` turns this and the next point off.
 - **A font the app doesn't ship.** A custom font that isn't registered (missing from `UIAppFonts`) falls back to Helvetica on both, but macOS's Helvetica has a tighter line (1.0 em against 1.175 em on iOS), so such text sits higher in a render. Registering the font closes the gap, and it's the same font on an iPhone too.
 - **Some controls are exposed differently to accessibility.** On the Mac, SwiftUI fills in a `Menu`'s custom label only after it's been read once, so simless reads the tree twice and a `Menu` row is labeled as on iOS ("Landing page, Chats"). Switches are `switch`, text fields are `field` (with their placeholder), and switches, text fields and a stepper's halves aren't flagged as small tap targets, since the system sizes them. A text field with neither a label nor a placeholder is flagged. Confirm other accessibility flags on platform-backed controls with `simless calibrate`.
 - **Text size:** `--text-size` and `-UIPreferredContentSizeCategoryName` scale text the way an iPhone does. An iOS app on the Mac normally resolves every text style to one size, so simless's runtime makes CoreText use iOS's sizes instead (body is 17 pt by default and 53 pt at AX5, as on an iPhone). Set `SIMLESS_DYNAMIC_TYPE=0` to turn that off.
-- **Pixels and images:** rendering is close to an iPhone's but not identical, and the Mac loads and draws images its own way. Use the simulator for final pixels and image checks.
+- **Pictures** are a screenshot of the device: 3x (2x on an iPhone SE and an iPad), sRGB, with real glass. Two parts are stand-ins that simless draws: the status bar (always 9:41, full battery) and, in UI tests and `act`, the keyboard (English keys or digits, whatever the app's language). UIKit draws with the Mac's version of iOS, so controls can look like a newer or older iOS than your simulator's. A sheet stands where an iPhone has it, but the screen behind it isn't dimmed, and `simless frames` shows only the end of a sheet's own movement: the frames in between are for what SwiftUI animates. Use the simulator for final pixels.
 - **Crashes:** a screen that crashes the render host is reported with the crash's first frames in your code or SwiftUI, and `render all` carries on with the other screens. SwiftUI itself can crash on the Mac where an iPhone doesn't (`Stepper` is the known case), so confirm such a crash in a simulator.
 
 </details>

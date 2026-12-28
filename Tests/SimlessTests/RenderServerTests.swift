@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import XCTest
 @testable import simless
@@ -48,19 +49,19 @@ final class RenderServerTests: XCTestCase {
     }
 
     func testOnlyHostsOfABuildWithoutTheKitGetTheRuntimesServer() {
-        XCTAssertEqual(RuntimeHost.baseEnvironment(slot(builtWithKit: false))["SIMLESS_RENDER_SERVER"], "1")
-        XCTAssertEqual(RuntimeHost.baseEnvironment(slot(builtWithKit: false, kind: "test"))["SIMLESS_RENDER_SERVER"], "1")
-        XCTAssertNil(RuntimeHost.baseEnvironment(slot(builtWithKit: true))["SIMLESS_RENDER_SERVER"])
+        XCTAssertEqual(try RuntimeHost.baseEnvironment(slot(builtWithKit: false))["SIMLESS_RENDER_SERVER"], "1")
+        XCTAssertEqual(try RuntimeHost.baseEnvironment(slot(builtWithKit: false, kind: "test"))["SIMLESS_RENDER_SERVER"], "1")
+        XCTAssertNil(try RuntimeHost.baseEnvironment(slot(builtWithKit: true))["SIMLESS_RENDER_SERVER"])
         // A record from before the mode was kept is from a build with the kit.
-        XCTAssertNil(RuntimeHost.baseEnvironment(slot(builtWithKit: nil))["SIMLESS_RENDER_SERVER"])
+        XCTAssertNil(try RuntimeHost.baseEnvironment(slot(builtWithKit: nil))["SIMLESS_RENDER_SERVER"])
     }
 
     /// The launch follows the installed build, not the file on disk: a kit
     /// added or deleted since then changes nothing until the next build.
     func testTheLaunchFollowsTheBuildNotTheSources() throws {
-        XCTAssertNil(RuntimeHost.baseEnvironment(slot(builtWithKit: true))["SIMLESS_RENDER_SERVER"])
+        XCTAssertNil(try RuntimeHost.baseEnvironment(slot(builtWithKit: true))["SIMLESS_RENDER_SERVER"])
         try writeKit()
-        XCTAssertEqual(RuntimeHost.baseEnvironment(slot(builtWithKit: false))["SIMLESS_RENDER_SERVER"], "1")
+        XCTAssertEqual(try RuntimeHost.baseEnvironment(slot(builtWithKit: false))["SIMLESS_RENDER_SERVER"], "1")
     }
 
     func testAddingDeletingOrEditingTheKitMakesReloadBuildTheApp() throws {
@@ -102,6 +103,10 @@ final class RenderServerTests: XCTestCase {
         XCTAssertFalse(RuntimeHost.keepsInjectedRuntime(kitless), "a runtime with no module is from an older simless")
         try "module".write(toFile: RuntimeHost.module(kitless), atomically: true, encoding: .utf8)
         XCTAssertTrue(RuntimeHost.keepsInjectedRuntime(kitless))
+        // Fork: so it starts only with the runtime of this simless.
+        try "/r/x".write(toFile: RuntimeHost.injectedRecord(kitless), atomically: true, encoding: .utf8)
+        XCTAssertNoThrow(try RuntimeHost.requireCurrentRuntime(kitless, current: { "/r/x" }))
+        XCTAssertThrowsError(try RuntimeHost.requireCurrentRuntime(kitless, current: { "/r/y" }))
         var kit = kitless
         kit.builtWithKit = true
         XCTAssertFalse(RuntimeHost.keepsInjectedRuntime(kit))

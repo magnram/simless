@@ -1,29 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import XCTest
 @testable import simless
 
 /// How long `CrashReport.summary` looks for macOS's crash report, which
 /// report it takes, and what answers when the report is late or never comes.
-final class CrashReportWaitTests: XCTestCase {
-    var root: String!
+final class CrashReportWaitTests: MadeUpCacheTestCase {
     var reports: String!
     var slot: SlotRecord!
     let noReport = "the host process died, and macOS wrote no crash report"
 
     override func setUpWithError() throws {
-        root = NSTemporaryDirectory() + "simless-crash-" + UUID().uuidString
-        reports = "\(root!)/DiagnosticReports"
+        try super.setUpWithError()
+        reports = "\(root)/DiagnosticReports"
         try FileManager.default.createDirectory(atPath: reports, withIntermediateDirectories: true)
         slot = SlotRecord(bundleBase: "com.example.app", n: 1, worktree: root, port: 50000)
         try FileManager.default.createDirectory(atPath: slot.dir, withIntermediateDirectories: true)
-    }
-
-    override func tearDown() {
-        try? FileManager.default.removeItem(atPath: slot.dir)
-        try? FileManager.default.removeItem(atPath: root)
-        try? FileManager.default.removeItem(atPath: Paths.workDir(forWorktree: root))
     }
 
     /// A report as macOS writes it: a JSON header line, then the JSON body,

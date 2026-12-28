@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Abacus.AI, Inc.
+// Changed in a modified version of abacusai/simless, see NOTICE.
 
 import AppKit
 
@@ -50,14 +51,25 @@ enum RuntimeHost {
     /// Copies `dylib`, a runtime of the current build, into the slot, with that
     /// build's module (`moduleDir`), and records the build (`injectedBuild`).
     static func installRuntime(_ slot: SlotRecord, dylib: String) throws {
-        let fm = FileManager.default
-        let copy = "\(slot.dir)/SimlessRuntime.dylib"
-        try? fm.removeItem(atPath: copy)
-        try fm.copyItem(atPath: dylib, toPath: copy)
+        try placeRuntime(slot, dylib: dylib)
         let build = try RuntimeBuild.moduleDir()
         try installModule(slot, build: build)
         try build.write(toFile: injectedRecord(slot), atomically: true, encoding: .utf8)
     }
+
+    /// Fork: replaces the slot's runtime in one step, so a start meanwhile finds the old one or the new one.
+    static func placeRuntime(_ slot: SlotRecord, dylib: String) throws {
+        let tmp = "\(slot.dir)/.\(UUID().uuidString).dylib"
+        try FileManager.default.copyItem(atPath: dylib, toPath: tmp)
+        guard rename(tmp, runtime(slot)) == 0 else {
+            let why = String(cString: strerror(errno))
+            try? FileManager.default.removeItem(atPath: tmp)
+            throw SimlessError("could not place SimlessRuntime.dylib in \(slot.slotID): \(why)")
+        }
+    }
+
+    /// The slot's copy of the runtime, which every one of its hosts must load.
+    static func runtime(_ slot: SlotRecord) -> String { "\(slot.dir)/SimlessRuntime.dylib" }
 
     /// Copies the module of the runtime build in folder `build` into the slot.
     static func installModule(_ slot: SlotRecord, build: String) throws {
@@ -79,6 +91,13 @@ enum RuntimeHost {
     /// and `reload` runs `up` when the runtime changed (`fullBuildReason`).
     static func keepsInjectedRuntime(_ slot: SlotRecord) -> Bool {
         slot.kind == nil && !slot.kitInBuild && exists("\(slot.dir)/SimlessRuntime.dylib") && exists(module(slot))
+    }
+
+    /// Fork: throws when such a slot has the runtime of another simless. The runtime isolates the host, so
+    /// one that an older simless put there may protect less than this one promises.
+    static func requireCurrentRuntime(_ slot: SlotRecord, current: () -> String = RuntimeBuild.currentDir) throws {
+        guard keepsInjectedRuntime(slot), injectedBuild(slot) != current() else { return }
+        throw SimlessError("not starting \(slot.slotID): another version of simless prepared it; run `simless up`")
     }
 
     /// The folder of the slot's copy of SimlessRuntime.swiftmodule, for `-I`. It
@@ -121,14 +140,16 @@ enum RuntimeHost {
 
     /// Environment every simless launch gets: the runtime, the original bundle
     /// id, and read access to the repository.
-    static func baseEnvironment(_ slot: SlotRecord) -> [String: String] {
+    static func baseEnvironment(_ slot: SlotRecord) throws -> [String: String] {
+        let ws = try Native.workspace(slot)
         var env: [String: String] = ["SIMLESS_HEADLESS": "1", "SIMLESS_SLOT_ID": slot.slotID]
         // A build without the kit: SimlessRuntime does the kit's part (hides the host, serves renders).
         env.merge(renderServer(kitInBuild: slot.kitInBuild)) { $1 }
         // The device the canvas stands for, as UIDevice.model reports it.
-        if let ws = try? Workspace.load(at: slot.worktree) { env["SIMLESS_DEVICE_MODEL"] = ws.config.device == "ipad" ? "iPad" : "iPhone" }
-        let runtime = "\(slot.dir)/SimlessRuntime.dylib"
-        if exists(runtime) { env["DYLD_INSERT_LIBRARIES"] = runtime }
+        env["SIMLESS_DEVICE_MODEL"] = ws.config.device == "ipad" ? "iPad" : "iPhone"
+        // Fork: also when the file is missing. macOS then ends the process before any of the app's code,
+        // where a start without the variable ran the app with no sandbox and no network block.
+        env["DYLD_INSERT_LIBRARIES"] = runtime(slot)
         if let original = try? String(contentsOfFile: "\(slot.dir)/original-id.txt", encoding: .utf8) {
             env["SIMLESS_ORIGINAL_BUNDLE_ID"] = original
         }
@@ -136,10 +157,12 @@ enum RuntimeHost {
         // under Xcode. Without it swift-dependencies and IssueReporting (`isTesting`) use live
         // dependency values and tests share the real UserDefaults.
         if slot.kind != nil { env["XCTestBundlePath"] = "\(slot.dir)/Simless.xctest" }
+        // Fork: an app can know a unit test run by this variable, which Xcode sets only for unit tests.
+        if slot.kind?.hasPrefix("test") == true { env["XCTestConfigurationFilePath"] = "" }
         // The runtime's idle poll tick, when the caller tunes it.
         if let tick = ProcessInfo.processInfo.environment["SIMLESS_IDLE_TICK_MS"] { env["SIMLESS_IDLE_TICK_MS"] = tick }
-        if Native.isNative(slot) { env.merge(Native.environment(slot)) { $1 } }
-        if let ws = try? Workspace.load(at: slot.worktree), let network = networkPolicy(ws, testHost: slot.kind != nil) {
+        env.merge(try Native.environment(slot)) { $1 }
+        if let network = networkPolicy(ws, testHost: slot.kind != nil) {
             env["SIMLESS_NETWORK"] = network
         }
         return env
@@ -215,25 +238,17 @@ enum RuntimeHost {
     private struct Exited: Error { let message: String }
 
     private static func launchOnce(_ slot: SlotRecord, env extra: [String: String], args: [String], timeout: Double) throws {
+        try Native.requirePrepared(slot)
         terminateAll(slot)
-        let app = try installedApp(slot)
-        var env = baseEnvironment(slot)
+        var env = try baseEnvironment(slot)
         env["SIMLESS_RUNTIME_PORT"] = String(slot.port)
         for (k, v) in extra { env[k] = v }
         try? FileManager.default.removeItem(atPath: "\(slot.dir)/host.log")
-        if Native.isNative(slot) {
-            try Native.launch(slot, env: env, args: args, log: "\(slot.dir)/host.log")
-        } else {
-            var cmd = ["/usr/bin/open", "-g", "-j", "--stderr", "\(slot.dir)/host.log", "--stdout", "\(slot.dir)/host.log"]
-            for (k, v) in env.sorted(by: { $0.key < $1.key }) { cmd += ["--env", "\(k)=\(v)"] }
-            cmd.append(app)
-            if !args.isEmpty { cmd += ["--args"] + args }
-            let r = try Shell.run(cmd)
-            guard r.code == 0 else { throw SimlessError("could not launch \(slot.slotID): \(r.out)") }
-        }
+        try Native.launch(slot, env: env, args: args, log: "\(slot.dir)/host.log")
         let deadline = now() + timeout
         while now() < deadline {
-            if let c = try? LineClient(port: slot.port, timeout: 2), let h = try? c.call(["cmd": "hello"]), h["ok"] as? Bool == true {
+            if let c = try? slot.runtimeClient(timeout: 2), let h = try? c.call(["cmd": "hello"]), h["ok"] as? Bool == true {
+                try Protection.require(Protection.pid(in: h), of: slot)
                 return
             }
             if now() > deadline - timeout + 5, !hasProcess(slot) {
@@ -253,7 +268,7 @@ enum RuntimeHost {
     }
 
     static func isRunning(_ slot: SlotRecord) -> Bool {
-        guard let c = try? LineClient(port: slot.port, timeout: 1) else { return false }
+        guard let c = try? slot.runtimeClient(timeout: 1) else { return false }
         return (try? c.call(["cmd": "hello"])) != nil
     }
 
