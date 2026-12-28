@@ -337,6 +337,7 @@ enum Followers {
 
 enum Picture {
     private static weak var moved: UIView?
+    static var isDrawing: Bool { moved != nil }
     /// The window whose view is being drawn.
     private(set) static weak var source: UIWindow?
     static func isSnapshot(_ window: UIWindow) -> Bool { NSStringFromClass(type(of: window)) == "_UISnapshotWindow" }
@@ -370,6 +371,8 @@ enum Picture {
         window.traitOverrides.preferredContentSizeCategory = traits.preferredContentSizeCategory
         window.traitOverrides.displayScale = traits.displayScale
         window.traitOverrides.activeAppearance = traits.activeAppearance
+        // A film stands still in time (Film.swift): the other window would draw its own moment.
+        (window.layer.speed, window.layer.timeOffset) = (own.layer.speed, own.layer.timeOffset)
     }
 
     /// Tells the views that they are in sight, as they are on an iPhone when the screen is taken: glass
@@ -402,7 +405,11 @@ enum Picture {
         Followers.settle(in: view.layer)
         (moved, source) = (view, view.window)
         defer { (moved, source) = (nil, nil) }
+        // Afterwards UIKit can put the view back in front of its siblings: the app's screen then hid its own sheet, in the
+        // next picture and for touches.
+        let parent = view.superview, place = parent?.subviews.firstIndex(of: view)
         view.drawHierarchy(in: rect, afterScreenUpdates: true)
+        if let parent, let place, view.superview === parent, parent.subviews.firstIndex(of: view) != place { parent.insertSubview(view, at: place) }
     }
 
     /// The screen as an iPhone's screenshot: every window's views, the keyboard and the status bar, in sRGB (the Mac's

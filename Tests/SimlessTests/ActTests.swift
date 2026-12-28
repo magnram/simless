@@ -83,6 +83,16 @@ final class ActTests: XCTestCase {
         XCTAssertTrue(readiness.observe(node(580)))
     }
 
+    func testATargetThatHasNotFadedInYetIsWaitedForAndGoesBeforeOneOffTheScreen() {
+        let tab: [String: Any] = ["ref": 1, "label": "Transactions", "hittable": false, "invisible": true, "frame": [101.0, 795.0, 128.0, 54.0]]
+        let text: [String: Any] = ["ref": 0, "label": "Transactions", "hittable": false, "frame": [201, 2685, 65, 13]]
+        XCTAssertEqual(Act.find("Transactions", in: [text, tab])?["ref"] as? Int, 1)
+        var readiness = Act.Readiness(idleSettled: true)
+        XCTAssertFalse(readiness.observe(tab))
+        XCTAssertFalse(readiness.observe(tab), "it holds still, but a touch would go through it")
+        XCTAssertTrue(readiness.observe(tab.merging(["hittable": true, "invisible": false]) { $1 }))
+    }
+
     func testWaitForMatchesTheExactLabelAndRole() {
         let tip: [[String: Any]] = [["role": "text", "label": "Got it?"], ["role": "button", "label": "Got it"]]
         var button = Act.Sightings(query: "Got it", role: "button", needed: 1)

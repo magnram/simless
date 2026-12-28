@@ -636,6 +636,8 @@ enum Snapshotter {
             n["selected"] = traits.contains(.selected) || ((obj as? UIControl)?.isSelected ?? false)
             let hit = Hit.point(obj, frame: f, window: windowBounds)
             n["hittable"] = hit != nil
+            // On its way in, as a screen that fades in is before its first frame.
+            if hit == nil, windowBounds.contains(CGPoint(x: f.midX, y: f.midY)), Hit.isInvisible(obj) { n["invisible"] = true }
             // Where a finger reaches it, when that isn't its middle.
             if let hit, hit != CGPoint(x: f.midX, y: f.midY) { n["hit"] = [Double(hit.x), Double(hit.y)] }
             if automationDepth > 0 { n["automationOnly"] = true }
@@ -879,7 +881,15 @@ enum Hit {
         if let i = UIAutomation.appWindows.firstIndex(where: { $0 === w }),
            UIAutomation.appWindows[(i + 1)...].contains(where: { $0.hitTest($0.convert(p, from: nil), with: nil) != nil }) { return false }
         guard let hit = w.hitTest(p, with: nil) else { return false }
-        return hit === view || hit.isDescendant(of: view) || view.isDescendant(of: hit)
+        // A touch goes through what is invisible, to a view around it.
+        return hit === view || hit.isDescendant(of: view) || view.isDescendant(of: hit) && !isInvisible(view, below: hit)
+    }
+
+    /// Whether it, or a view around it, is hidden or has no opacity, where UIKit's hit test passes it by.
+    static func isInvisible(_ obj: NSObject) -> Bool { Snapshotter.view(of: obj).map { isInvisible($0, below: nil) } ?? false }
+
+    private static func isInvisible(_ view: UIView, below top: UIView?) -> Bool {
+        sequence(first: view, next: { $0.superview }).prefix { $0 !== top }.contains { $0.isHidden || $0.alpha < 0.01 }
     }
 }
 
@@ -907,15 +917,48 @@ enum Overlay {
 /// screen updates is what runs that update (a flush or a layout pass doesn't),
 /// and it costs 40 to 70 ms, so it runs only when a view the screen lists
 /// isn't in the window yet, or a collection view has updates it hasn't shown.
+/// A transition SwiftUI draws itself (a screen that fades in once its data is
+/// there) stands still in the same way, at no opacity, and is played to its end.
 enum ScreenUpdates {
     /// Whether there was an update to run.
     @discardableResult
     static func apply() -> Bool {
         guard let w = UIAutomation.renderWindow, w.windowScene == nil else { return false }
         let root = w.rootViewController?.view ?? w
-        guard pending(root, depth: 0) else { return false }
-        _ = root.snapshotView(afterScreenUpdates: true)
+        let updated = pending(root, depth: 0)
+        if updated { _ = root.snapshotView(afterScreenUpdates: true) }
+        return playFades(in: root) || updated
+    }
+
+    /// The opacity each see-through view came to rest at, so it isn't waited for again.
+    private static let resting = NSMapTable<UIView, NSNumber>.weakToStrongObjects()
+
+    /// Lays the screen out until the UIKit views SwiftUI fades have stopped changing: SwiftUI's own animations move on
+    /// in a layout. (A snapshot moves the view to another window, where a bar can lose its place below the status bar.)
+    /// A view that is meant to be see-through costs three layouts, once.
+    private static func playFades(in root: UIView) -> Bool {
+        guard !MainActor.assumeIsolated({ Film.isHeld }) else { return false }
+        func fading() -> [UIView] { faded(root).filter { resting.object(forKey: $0)?.doubleValue != Double($0.alpha) } }
+        var views = fading(), still = 0
+        guard !views.isEmpty else { return false }
+        let deadline = Date().addingTimeInterval(2)
+        while !views.isEmpty, still < 3, Date() < deadline {
+            let before = views.map(\.alpha)
+            for v in views { sequence(first: v, next: \.superview).forEach { $0.setNeedsLayout() } }
+            root.window?.layoutIfNeeded()
+            StrictClock.run(0.016)
+            still = views.map(\.alpha) == before ? still + 1 : 0
+            views = fading()
+        }
+        for v in views { resting.setObject(NSNumber(value: Double(v.alpha)), forKey: v) }
         return true
+    }
+
+    /// The UIKit views in SwiftUI's hands that aren't opaque.
+    private static func faded(_ view: UIView) -> [UIView] {
+        if view.isHidden { return [] }
+        let own = view.alpha < 1 && String(describing: type(of: view)).contains("PlatformViewHost") ? [view] : []
+        return own + view.subviews.flatMap(faded)
     }
 
     private static func pending(_ obj: NSObject, depth: Int) -> Bool {

@@ -7,13 +7,15 @@
 
 - **Test and UI hosts keep their connection.** macOS closes a process's network sockets about 0.1 s after a host starts, so simless now talks to these hosts through a Unix socket in the slot's folder. A host gets two attempts to start, and a second attempt is printed.
 - **UI tests fail where XCUITest fails.** Acting on or reading an element that matches several times or not at all, a tap on something that is covered or off the screen, `typeText` without keyboard focus, and an action the app didn't do now fail the test. Pinch, rotate and two-finger tap say that they need the simulator. Taps on disabled controls, menu items and alert buttons do nothing.
-- **A tap waits until the app is idle, and checks where the element is at that moment.** Right after a launch it could land where the tab bar was still being laid out.
+- **A tap waits until the app is idle, and checks where the element is at that moment.** Right after a launch it could land where the tab bar was still being laid out. A tap also waits for a screen that has not begun to fade in, instead of going through it to what lies behind, and a render host plays such a fade to its end. It stood still there, so a tap on a tab right after the launch did nothing.
 - **A low sheet moves up above the keyboard, and an element behind a bar is scrolled clear of it before a tap**, as on an iPhone.
 - **Renders look like an iPhone's.** Text has iOS's width, line height and weight, semantic colors have iOS's values in light and dark mode, and pictures are 3x and sRGB with glass, active buttons and a status bar. A sheet comes up from the bottom edge, below the status bar. Phone canvases get the phone idiom by default (`--idiom pad` for the old way). Hosts are light whatever the Mac is set to.
 - **`"isolate": true` closes more.** A host writes only its slot's home and socket (before: the whole slot, and everything outside the user's home, `/tmp` and `/Volumes`), saves preferences only under its slot's id, reads no temporary folder of the user, and connects to nothing but its own port and socket, so no DNS and no other program's Unix socket. iCloud, push, Apple events, LaunchServices registration and signals to other programs are denied. The UI test runner has the same profile, plus its artifacts.
 - **`simless frames`** takes a series of pictures while an animation runs, each with its time.
 - **A render host starts when another program uses its port.** The check for a free port looked only at 127.0.0.1, but the host's listener also can't have a port that an outgoing connection of another program uses. The host then never answered.
 - **Pictures count the safe area once.** Some screens were drawn too low, by the height of the status bar.
+- **A sheet stays in front after a picture.** UIKit could put the app's screen back over its own sheet when a picture was taken, so the next picture and the next tap missed the sheet.
+- **`simless film`** films what a step sets off, at 60 frames for each second of the animation however long a picture takes: numbered frames, a contact sheet, a film, and a text that says when each element starts and stops moving and its largest step between two frames, so an animation that is missing shows. SwiftUI's animations, UIKit's, sheets, pushes and tab changes play as on an iPhone.
 
 ## 0.8.0 (2026-12-13)
 

@@ -77,8 +77,14 @@ public func simlessRuntimeFrames(_ json: UnsafePointer<CChar>, _ window: UnsafeM
     MainActor.assumeIsolated {
         let req = (try? JSONSerialization.jsonObject(with: Data(String(cString: json).utf8))) as? [String: Any] ?? [:]
         UIAutomation.renderWindow = window.map { Unmanaged<UIWindow>.fromOpaque($0).takeUnretainedValue() }
-        let answer = Frames.handle(req["cmd"] as? String ?? "", req)
-        let data = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data(#"{"ok":false}"#.utf8)
-        String(decoding: data, as: UTF8.self).withCString { reply($0, context) }
+        let cmd = req["cmd"] as? String ?? ""
+        func send(_ answer: [String: Any]) {
+            let data = (try? JSONSerialization.data(withJSONObject: Connection.finite(answer))) ?? Data(#"{"ok":false}"#.utf8)
+            String(decoding: data, as: UTF8.self).withCString { reply($0, context) }
+        }
+        if ["frames.start", "frames.read"].contains(cmd) { return send(Frames.handle(cmd, req)) }
+        // A film runs the run loop between its frames; the main queue drains then only outside a block of its own.
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { send(Film.handle(cmd, req)) }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 }

@@ -66,15 +66,17 @@ enum Act {
         return steps
     }
 
-    /// `recorder` (`simless frames`) takes pictures from the last step on.
-    static func run(_ args: Args, recorder: FrameRecorder? = nil) throws {
-        guard args.positional.count >= (recorder == nil ? 2 : 1) else { throw SimlessError(recorder == nil ? usage : FrameRecorder.usage) }
+    /// `recorder` (`simless frames`) takes pictures from the last step on, `film` (`simless film`) a film of it.
+    static func run(_ args: Args, recorder: FrameRecorder? = nil, film: FilmRecorder? = nil) throws {
+        guard args.positional.count >= (recorder == nil ? 2 : 1) else {
+            throw SimlessError(film != nil ? FilmRecorder.usage : recorder == nil ? usage : FrameRecorder.usage)
+        }
         let fixture = args.positional[0]
         let steps = try parse(Array(args.positional.dropFirst()))
         let ws = try Workspace.load()
         let slot = try runningSlot(ws)
-        if (slot.stats()?["kit"] as? Int ?? 1) < (recorder == nil ? actKit : framesKit) {
-            throw SimlessError("`simless \(recorder == nil ? "act" : "frames")` needs a newer \(ws.config.kitFile); run `simless init`, then `simless up`")
+        if (slot.stats()?["kit"] as? Int ?? 1) < (recorder == nil && film == nil ? actKit : framesKit) {
+            throw SimlessError("`simless \(film != nil ? "film" : recorder == nil ? "act" : "frames")` needs a newer \(ws.config.kitFile); run `simless init`, then `simless up`")
         }
         var options = Render.Options(dark: args.flags.contains("--dark"), device: args.values["--device"] ?? ws.config.device,
                                      json: args.flags.contains("--json"))
@@ -110,14 +112,21 @@ enum Act {
         var settled = true
         for (i, step) in steps.enumerated() {
             do {
-                if i == steps.count - 1 { try recorder?.start(client) }
-                let how = try perform(step, client: client, canvas: c, settled: &settled) { try readTree() }
+                let last = i == steps.count - 1
+                if last { try recorder?.start(client); try film?.hold(client) }
+                let how = try perform(step, client: client, canvas: c, settled: &settled, film: last ? film : nil) { try readTree() }
                 lines.append("  ✓ \(step.text)" + (how.map { " (\($0))" } ?? ""))
             } catch {
                 lines.append("  ✗ \(step.text): \(error)")
                 failed = "\(step.text): \(error)"
                 break
             }
+        }
+        if let film {
+            defer { film.release(client) }
+            guard failed == nil else { throw SimlessError("step failed: \(failed!)") }
+            if !options.json { print(lines.joined(separator: "\n").replacingOccurrences(of: " · act", with: " · film")) }
+            return try film.finish(client, json: options.json)
         }
         if let recorder, failed == nil {
             if steps.isEmpty {
@@ -155,7 +164,7 @@ enum Act {
 
     /// Does one step; returns how, when it's worth saying. `settled` carries whether the screen was last
     /// seen idle from one step to the next.
-    private static func perform(_ step: Step, client: LineClient, canvas c: Render.Canvas, settled: inout Bool,
+    private static func perform(_ step: Step, client: LineClient, canvas c: Render.Canvas, settled: inout Bool, film: FilmRecorder? = nil,
                                 readTree: () throws -> [String: Any]) throws -> String? {
         func call(_ req: [String: Any]) throws -> [String: Any] {
             let r = try client.call(req)
@@ -163,6 +172,8 @@ enum Act {
             return r
         }
         func settle() {
+            // What the step set in motion is the film's to play.
+            if film != nil { return }
             let r = try? client.call(["cmd": "ui.idle", "timeout": 2.0])
             settled = r?["settled"] as? Bool == true
             if let r, !settled { Log.info("  note: still busy after 2 s (\(r["busy"] as? String ?? "")); going on") }
@@ -188,7 +199,7 @@ enum Act {
                 })
                 throw SimlessError("nothing on screen matches \"\(query)\"" + (some.isEmpty ? "" : "; on screen: \(some)"))
             }
-            if !ready { Log.info("  note: \"\(query)\" was still moving after \(stepTimeout); acting anyway") }
+            if !ready { Log.info("  note: \"\(query)\" was still \(node["invisible"] as? Bool == true ? "invisible" : "moving") after \(stepTimeout); acting anyway") }
             return (node, snap["generation"] as? Int ?? 0)
         }
         func waitFor(_ query: String, role: String?) throws {
@@ -270,7 +281,8 @@ enum Act {
         mutating func observe(_ node: [String: Any]?) -> Bool {
             let frame = node?["frame"] as? [Double]
             defer { (first, previous) = (false, frame) }
-            guard node != nil else { return false }
+            // A tap goes through a screen that hasn't begun to fade in, to whatever is behind it.
+            guard let node, node["invisible"] as? Bool != true else { return false }
             return (first && idleSettled) || (frame != nil && frame == previous)
         }
     }
@@ -335,7 +347,9 @@ enum Act {
     }
 
     private static func find(_ query: String, among candidates: [[String: Any]]) -> [String: Any]? {
-        let ranked = candidates.filter { $0["hittable"] as? Bool == true } + candidates.filter { $0["hittable"] as? Bool != true }
+        // Then what is about to fade in, before what lies outside the screen.
+        func rank(_ n: [String: Any]) -> Int { n["hittable"] as? Bool == true ? 0 : n["invisible"] as? Bool == true ? 1 : 2 }
+        let ranked = (0...2).flatMap { r in candidates.filter { rank($0) == r } }
         if query.hasPrefix("#") {
             let id = String(query.dropFirst())
             return ranked.first { $0["id"] as? String == id }

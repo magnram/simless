@@ -308,6 +308,8 @@ struct Node {
     let selected: Bool
     let focused: Bool
     let hittable: Bool
+    /// Hidden or without opacity, as a screen that fades in is before its first frame.
+    let invisible: Bool
     /// Where a finger reaches the element: its middle, or the middle of what shows of it.
     let hitPoint: CGPoint
 
@@ -328,6 +330,7 @@ struct Node {
         selected = d["selected"] as? Bool ?? false
         focused = d["focused"] as? Bool ?? false
         hittable = d["hittable"] as? Bool ?? false
+        invisible = d["invisible"] as? Bool ?? false
         let h = (d["hit"] as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []
         hitPoint = h.count == 2 ? CGPoint(x: h[0], y: h[1]) : CGPoint(x: frame.midX, y: frame.midY)
     }
@@ -624,6 +627,13 @@ class XCUIElement: NSObject, @unchecked Sendable {
     private func hitTarget(_ what: String) -> Node? {
         host.settle()
         guard var n = target(what) else { return nil }
+        // Its screen may be about to fade in.
+        let deadline = Date().addingTimeInterval(3)
+        while n.invisible, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+            guard let again = target(what) else { return nil }
+            n = again
+        }
         if !n.hittable {
             host.act(["cmd": "ui.scrollToVisible", "ref": n.ref, "generation": host.generation])
             guard let again = target(what) else { return nil }

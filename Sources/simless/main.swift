@@ -23,6 +23,9 @@ simless: fast, headless, simulator-free SwiftUI checks for AI agents.
   simless frames <fixture> [<step>...] --png <dir>   the steps of act, with pictures from the last one on: an animation,
         a sheet, a tab or a pushed page while it moves; without steps, the screen as it comes up
         [--for <ms, default 1000>] [--every <ms, default 33>]; each picture's name and frames.json have its time
+  simless film <fixture> <step>... --out <dir>   the steps of act; the last one filmed at 60 frames a second whatever a
+        picture costs: numbered frames, sheet.png, film.mp4, and in text when each element starts and stops moving and
+        its largest step between two frames, so an animation that is missing shows  [--for <ms>] [--fps <n>] [--text]
         [--dark] [--device iphone|iphone-small|iphone-max|ipad] [--matrix] [--png <file|dir>] [--json]
         [--locale <lang, e.g. hr>] [--text-size xs…xxxl|ax1…ax5] [--idiom phone|pad] [--settle <ms>]
         --matrix: light+dark × iphone, iphone-small, ipad
@@ -72,7 +75,7 @@ struct Args {
 
     init(_ raw: [String]) {
         let valued: Set<String> = ["--hosts", "--device", "--png", "--render", "--kit-dir", "--scheme", "--project", "--test-target", "--template",
-                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from", "--every", "--for"]
+                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from", "--every", "--for", "--out", "--fps"]
         let repeatable: Set<String> = ["--skip"]
         var i = 0
         while i < raw.count {
@@ -1042,6 +1045,7 @@ do {
     case "reload": if args.flags.contains("--json") { JSONReport.reload(args) } else { try cmdReload(args) }
     case "act": try Act.run(args)
     case "frames": try Act.run(args, recorder: FrameRecorder(args))
+    case "film": try Act.run(args, film: FilmRecorder(args))
     case "test": try cmdTest(args)
     case "status": try cmdStatus(args)
     case "doctor": try cmdDoctor(args)

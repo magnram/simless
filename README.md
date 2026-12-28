@@ -199,6 +199,9 @@ simless act <fixture> <step>...   render a fixture, interact with it, then print
       steps: tap "<label|#id>"  type "<#id|label>" "<text>"  swipe up|down|left|right [on "<label|#id>"]
              longpress "<label|#id>"  wait <ms>  wait-for "<label|#id>" [as <role>]
              [--device …] [--dark] [--png <file|dir>] [--json]
+simless film <fixture> <step>... --out <dir>   the steps of act, the last one filmed at 60 frames a second: frames,
+                                  sheet.png, film.mp4, and in text what moves, from when to when and with what largest
+                                  step, so a missing animation shows  [--for <ms>] [--fps <n>] [--text]
 simless reload [files...]         hot-reload everything edited since `simless up`
       [--render <fixture|all>] [--matrix] [--no-fallback] [--dry-run]
 simless test [Target/Class/method...|all]   unit tests on the Mac, local package tests included

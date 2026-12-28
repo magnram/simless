@@ -99,6 +99,18 @@ These are the platform facts behind simless's design, found by building it again
   - A two-line label wrapped differently: 334 pt wide in simless, 320 pt in the simulator, because of font metrics.
   - A `Menu` with a custom label had no accessibility label on the Mac but did on iOS.
 
+## Animations
+
+`simless film` (Runtime/Film.swift, Animations.swift, Motion.swift, clock.c) stops the app's clock and moves it one frame at a time.
+
+- **A window without a scene plays no Core Animation.** Its layers are in no `CAContext`: `presentation()` is nil, and an animation is over before it began. Film keeps the animations itself and has Core Animation work out their values in stand-in layers, in a `CAContext.localContext` with speed 0 and the film's time as `timeOffset`. SwiftUI's own animations write plain values and need only the clock.
+- **UIKit has a second engine.** Pushes, a tab bar's lens and other springs run in `AnimationKit.InProcessAnimationManager`, which works values out on a display link's thread and gives them to layers as `CAPresentationModifier`. `-[UIView _removeAllRetargetableAnimationsIfDetatchedFromContext]` drops them when a view without a context changes windows, and a picture (`drawHierarchy`) of a hidden window does that each time.
+- **A sheet fades in as on a Mac** unless `-[UISheetPresentationController _prefersiOSStyling]` is true. Then it slides up.
+- **SwiftUI pushes without animation** in a window whose scene isn't active. `NavigationStackCoordinator` asks for `windowScene.activationState`.
+- **SwiftUI's layout runs in `performWithoutAnimation`.** On an iPhone its updates come from a display link, and in a hidden window only from a layout, so UIKit animations it started had no duration.
+- **How close it is.** The same seven screens recorded once in an iPhone simulator, difference between the curves (rms, part of the way): SwiftUI's curves 0.8 to 1.7 %, UIKit's 0.1 to 0.4 %, a sheet's slide 0.2 %, a push 0.5 %, a tab's lens 1.3 %.
+- **What a film doesn't show.** The dimming behind a sheet is not shown, in the pictures or in the text. The glass of the bars under a sheet is drawn again at once when the sheet comes up: in the pictures a tab bar goes and a bar button can turn gray, and the text leaves it out. Glass is drawn by the Mac, and the lens over a tab bends less than an iPhone's. Completion blocks of a `CATransaction` come early. An endless animation is filmed until the time is up.
+
 ## Hot reload
 
 - **Compiler command lines:** Xcode no longer logs per-file compile commands (since 16.3). Reconstruct the flags from build settings instead.
