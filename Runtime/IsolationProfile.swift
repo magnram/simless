@@ -9,9 +9,10 @@ import Foundation
 
 enum IsolationProfile {
     /// The profile of a host started with `env`, or nil for one that isn't isolated. `writable` is what the
-    /// UI test runner writes on top: the run's artifacts.
+    /// UI test runner writes on top: the run's artifacts. Also nil when `localPortRefusal` says no.
     static func make(env: [String: String], writable: [String] = []) -> String? {
-        guard let slot = env["SIMLESS_ISOLATE_SLOT"].map(real), let home = env["SIMLESS_ISOLATE_USER_HOME"].map(real) else { return nil }
+        guard let slot = env["SIMLESS_ISOLATE_SLOT"].map(real), let home = env["SIMLESS_ISOLATE_USER_HOME"].map(real),
+              localPortRefusal(env) == nil else { return nil }
         let readable = (env["SIMLESS_ISOLATE_READ"] ?? "").split(separator: "\n").map { real(String($0)) }
         // Without a port the host gets none: a profile takes no port 0.
         let port = env["SIMLESS_ISOLATE_PORT"].map { "(remote ip \(q("localhost:" + $0))) " } ?? ""
@@ -29,12 +30,36 @@ enum IsolationProfile {
             (allow file-read* (subpath \(q(slot)))\(readable.map { " (subpath \(q($0)))" }.joined())\(more))
             (allow file-read-metadata (path-ancestors \(q(slot))))
             (deny network-outbound)
-            (allow network-outbound \(port)(literal \(q(slot + "/host.sock"))))
+            (allow network-outbound \(port)(literal \(q(slot + "/host.sock"))))\(localPortRule(env))
             (deny user-preference-write)
             \(preferences(env["SIMLESS_SLOT_ID"]))
             \(services)
             (deny mach-lookup (global-name \(q(marker(env["SIMLESS_SLOT_ID"])))))
             """
+    }
+
+    static let localPortKey = "SIMLESS_ISOLATE_LOCAL_PORT"
+
+    /// The one port `simless test --allow-local-port` opens. `tcp4`, so ::1 and UDP stay closed. A profile can't
+    /// name an address, only "localhost", which to the kernel is every address of this Mac: never another machine.
+    private static func localPortRule(_ env: [String: String]) -> String {
+        env[localPortKey].flatMap(localPort).map { "\n(allow network-outbound (remote tcp4 \(q("localhost:\($0)"))))" } ?? ""
+    }
+
+    /// Why a host started with `env` can't have the port it is given, or nil. Only a unit test host may have one:
+    /// a render host, a UI test host and the UI test runner that are given one get no profile, so they don't start.
+    static func localPortRefusal(_ env: [String: String]) -> String? {
+        guard let given = env[localPortKey] else { return nil }
+        guard (env["SIMLESS_SLOT_ID"] ?? "").range(of: #"\.simless[0-9]+-test[0-9]*\z"#, options: .regularExpression) != nil else {
+            return "only a unit test host may get a local port"
+        }
+        return localPort(given) == nil ? "the local port isn't one number from 1024 to 65535" : nil
+    }
+
+    /// Plain digits only. Ports below 1024 are the Mac's own services (SSH, file sharing).
+    static func localPort(_ s: String) -> Int? {
+        guard s.range(of: #"\A[1-9][0-9]{3,4}\z"#, options: .regularExpression) != nil, let port = Int(s), (1024...65535).contains(port) else { return nil }
+        return port
     }
 
     /// A service that doesn't exist and that only this slot's profile denies by name, so a process can ask the

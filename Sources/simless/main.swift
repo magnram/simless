@@ -40,6 +40,8 @@ simless: fast, headless, simulator-free SwiftUI checks for AI agents.
         [--from <file|->]: test ids from a file or stdin, one per line, as the results JSON writes them
         (unit and UI ids can be mixed: both run, one exit code)
         [--allow-missing]: an id that matches no test is fine (by default it's not run, and the run fails)
+        [--allow-local-port <port>]: unit test hosts may reach this one TCP port on 127.0.0.1, for this run
+        (never for UI tests or renders); runs the tests in tests.needsLocalPort too
         [--no-build]: never build first; when files changed since the last build, say which and run nothing
   simless test ui [UITarget[/Class[/method]]...]   XCUITest UI tests, unchanged, in hidden hosts
         (naming a UI test target, class or test runs it the same way)
@@ -75,7 +77,8 @@ struct Args {
 
     init(_ raw: [String]) {
         let valued: Set<String> = ["--hosts", "--device", "--png", "--render", "--kit-dir", "--scheme", "--project", "--test-target", "--template",
-                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from", "--every", "--for", "--out", "--fps"]
+                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from", "--every", "--for", "--out", "--fps",
+                                   LocalPort.option]
         let repeatable: Set<String> = ["--skip"]
         var i = 0
         while i < raw.count {
@@ -1031,6 +1034,8 @@ if args.flags.contains("--help") || args.flags.contains("-h") {
 }
 
 do {
+    // Fork: before anything runs, so another command that is asked to open the network block does nothing at all.
+    _ = try LocalPort.requested(command: command, arguments: Array(raw.dropFirst()))
     if !["help", "-h", "--help", "init", "skill", "version", "--version"].contains(command) { try Cleanup.collectGarbage() }
     // Fork: refuses at once, instead of after a build. With --json the refusal comes as JSON, from the start itself.
     if ["up", "render", "start", "reload", "act", "frames", "test", "calibrate"].contains(command) {

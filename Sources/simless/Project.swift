@@ -48,6 +48,7 @@ struct Config: Codable {
         var timeout: Double?          // seconds one test may run before simless stops the run (default 600)
         var skip: [String]?           // always skipped, like --skip
         var simulatorOnly: [String: String]?  // "Target/Suite/test()": why it needs a simulator
+        var needsLocalPort: [String: String]? // "Target/Suite": why; simulator-only, except in a run with --allow-local-port
         var jobs: Int?                // Swift Testing tests running at once per host
         var hosts: Int?               // test hosts running side by side (default: up to 4 for 4+ targets)
         var uiJobs: Int?              // UI test hosts running side by side (default: up to 4)
@@ -55,6 +56,12 @@ struct Config: Codable {
         var uiSources: [String: String]?  // UI test target -> source folder, when it isn't a synchronized folder
         var uiDevices: [String: [String]]?  // more devices for UI tests and what runs on each,
                                             // e.g. {"ipad": ["AppUITests/IPadUITests"]} ([] for everything)
+
+        /// The tests a run leaves to a simulator: those that need a local server too, unless the run may reach one.
+        func leftOut(localPort: Int?) -> [String: String] {
+            let marked = simulatorOnly ?? [:]
+            return localPort != nil ? marked : marked.merging(needsLocalPort ?? [:]) { mark, _ in mark }
+        }
     }
     struct Calibration: Codable {
         var runtime: String?          // iOS version of the simulator, e.g. "26.5" (default: newest installed)

@@ -31,7 +31,7 @@ enum Isolation {
         if env["SIMLESS_ISOLATE_INHERITED"] == "1", holds(id) { runtimeLog("isolation: inherited from the test runner"); return }
         guard let profile = IsolationProfile.make(env: env) else {
             guard env["SIMLESS_ISOLATE_SLOT"] != nil else { return }
-            runtimeLog("isolation failed: SIMLESS_ISOLATE_USER_HOME isn't set")
+            runtimeLog("isolation failed: \(IsolationProfile.localPortRefusal(env) ?? "SIMLESS_ISOLATE_USER_HOME isn't set")")
             exit(70)
         }
         if env["SIMLESS_ISOLATE_DEBUG"] == "1" { runtimeLog("isolation profile:\n" + profile) }

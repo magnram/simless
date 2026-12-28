@@ -80,7 +80,11 @@ enum TestEngine {
     /// both. Exits non-zero unless everything selected ran and passed.
     static func run(_ given: Args) throws {
         let ws = try Workspace.load()
-        if given.flags.contains("--simulator-only") { try printSimulatorOnly(ws); return }
+        if given.flags.contains("--simulator-only") {
+            if given.values[LocalPort.option] != nil { throw SimlessError("--simulator-only runs no tests: leave out \(LocalPort.option)") }
+            try printSimulatorOnly(ws)
+            return
+        }
         // The results files this run answers for: both until the selection is
         // known, then the unit or UI one, or both. They never keep an earlier
         // run's answer: they say ok: false while this run goes, and say why
@@ -161,6 +165,12 @@ enum TestEngine {
         }
         let runsUnit = !uiOnly && (positional.isEmpty || !unitPart.isEmpty)
         let runsUI = uiOnly || !uiPart.isEmpty
+        // Refused before any build or host: nothing opens for a run that is wrong.
+        if let port = args.values[LocalPort.option].flatMap(IsolationProfile.localPort) {
+            try LocalPort.check(port, runsUI: runsUI, hostPorts: Set(GlobalState.load().slots.map(\.port)))
+            print(LocalPort.notice(port))
+            fflush(stdout)
+        }
         let files = (runsUnit ? [unitResults] : []) + (runsUI ? [uiResults] : [])
         planned(files)
         for f in files { writeFailure(ws: ws, file: f, reason: "running") }
@@ -202,7 +212,8 @@ enum TestEngine {
             throw SimlessError("unknown test target in \(f); targets: \((appTargets + packageTargets).sorted().joined(separator: ", "))")
         }
         let wanted = all ? Set(known) : Set(filters.map { String($0.split(separator: "/").first ?? "") })
-        let simulatorOnly = config?.simulatorOnly ?? [:]
+        let localPort = args.values[LocalPort.option].flatMap(IsolationProfile.localPort)
+        let simulatorOnly = config?.leftOut(localPort: localPort) ?? [:]
         let skips = (config?.skip ?? []) + (args.repeated["--skip"] ?? []) + simulatorOnly.keys.sorted()
         // The marked tests this run would have run.
         let markedHere = simulatorOnly.keys.filter { k in
@@ -257,7 +268,7 @@ enum TestEngine {
         let sessions = try shards.indices.map { i -> Session in
             let ownApp = try RuntimeHost.appBundle(slots[i])
             let own = shards[i].targets.map { t in t.bundle.hasPrefix(app + "/") ? Target(name: t.name, module: t.module, bundle: ownApp + t.bundle.dropFirst(app.count)) : t }
-            return Session(ws: ws, slot: slots[i], targets: own, timeout: timeout, width: width)
+            return Session(ws: ws, slot: slots[i], targets: own, timeout: timeout, width: width, localPort: localPort)
         }
         let combined = Session(ws: ws, slot: firstSlot, targets: targets, timeout: timeout, width: width)
         Budget.start(ws, kind: "unit", hosts: sessions.count)
@@ -293,6 +304,8 @@ enum TestEngine {
                 session.standby()
                 results.mutate { $0.append(result) }
             } catch {
+                // standby() didn't replace this host: one with an open port never outlives its run.
+                if localPort != nil { RuntimeHost.terminateAll(session.slot) }
                 errors.mutate { $0.append(error) }
             }
         }
@@ -562,7 +575,7 @@ enum TestEngine {
     }
 
     static func printSimulatorOnly(_ ws: Workspace) throws {
-        var list = ws.config.tests?.simulatorOnly ?? [:]
+        var list = ws.config.tests?.leftOut(localPort: nil) ?? [:]
         if let d = FileManager.default.contents(atPath: "\(ws.work)/test-results.json"),
            let r = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
            let skipped = r["simulatorOnly"] as? [String: String] {
@@ -717,15 +730,18 @@ final class Session {
     let targets: [TestEngine.Target]
     let timeout: Double
     let width: Int?
+    /// The port on 127.0.0.1 this run's hosts may reach (LocalPort.swift). Never for a standby host.
+    let localPort: Int?
     /// Every test in this session's bundles (runtime ids), from its first load.
     var known: [String] = []
 
-    init(ws: Workspace, slot: SlotRecord, targets: [TestEngine.Target], timeout: Double, width: Int?) {
+    init(ws: Workspace, slot: SlotRecord, targets: [TestEngine.Target], timeout: Double, width: Int?, localPort: Int? = nil) {
         self.ws = ws
         self.slot = slot
         self.targets = targets
         self.timeout = timeout
         self.width = width
+        self.localPort = localPort
     }
 
     /// "Module.Suite/test()" -> "Target/Suite/test()".
@@ -758,7 +774,7 @@ final class Session {
 
     // MARK: Host
 
-    private func environment() -> [String: String] {
+    func environment() -> [String: String] {
         var env = RuntimeBuild.testFrameworkEnv
         if Native.isNative(slot), exists(Native.testFrameworks(slot)) {
             env["DYLD_FRAMEWORK_PATH"] = [Native.testFrameworks(slot), env["DYLD_FRAMEWORK_PATH"]].compactMap { $0 }.joined(separator: ":")
@@ -778,6 +794,13 @@ final class Session {
         return env
     }
 
+    /// The environment of a host that runs tests now, with the port the caller opened.
+    func runEnvironment() -> [String: String] {
+        var env = environment()
+        if let localPort { env[LocalPort.environmentKey] = String(localPort) }
+        return env
+    }
+
     /// A fresh host: the standby one if it's up and untouched, else a new launch.
     /// Every run starts from a fresh install's data, like a simulator's clone:
     /// files, preferences and caches earlier runs saved would make results
@@ -792,7 +815,8 @@ final class Session {
         // newer simless means a fresh host.
         let saved = (try? String(contentsOfFile: "\(slot.dir)/standby-token", encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
         let token = saved.first
-        let sameRuntime = saved.count > 1 && saved[1] == String(mtime("\(slot.dir)/SimlessRuntime.dylib"))
+        // A standby host was started with the network block closed, and a process can't change its sandbox.
+        let sameRuntime = localPort == nil && saved.count > 1 && saved[1] == String(mtime("\(slot.dir)/SimlessRuntime.dylib"))
         if sameRuntime, let c = try? slot.runtimeClient(timeout: 2), let h = try? c.call(["cmd": "hello"]),
            (h["loaded"] as? [String] ?? []).isEmpty, let token, h["token"] as? String == token,
            Protection.holds(Protection.pid(in: h), of: slot) {
@@ -805,12 +829,12 @@ final class Session {
         RuntimeHost.terminateAll(slot)
         wipe()
         do {
-            try RuntimeHost.launch(slot, env: environment())
+            try RuntimeHost.launch(slot, env: runEnvironment())
         } catch let error as SimlessError where error.description.contains("cannot be opened") {
             // LaunchServices occasionally loses an installed copy; installing it again fixes that.
             Log.info("note: \(slot.slotID) wouldn't open (\(error)); installing it again")
             try Slots.install(slot, ws: ws)
-            try RuntimeHost.launch(slot, env: environment())
+            try RuntimeHost.launch(slot, env: runEnvironment())
         }
         Log.debug("test host up in \(secs(t))")
         return try slot.runtimeClient(timeout: 30)
