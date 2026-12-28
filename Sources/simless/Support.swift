@@ -468,7 +468,8 @@ func freePort(avoiding: Set<Int> = [], pick: () throws -> Int = osFreePort) thro
     throw SimlessError("the OS kept giving ports that simless hosts hold")
 }
 
-/// The port the OS gives a bind to 127.0.0.1:0.
+/// A port that is free on every address, not only 127.0.0.1: a render host's listener (Network.framework)
+/// can't have one that another program's outgoing connection uses.
 func osFreePort() throws -> Int {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { throw SimlessError("cannot open a socket to find a free port") }
@@ -476,7 +477,7 @@ func osFreePort() throws -> Int {
     var addr = sockaddr_in()
     addr.sin_family = sa_family_t(AF_INET)
     addr.sin_port = 0
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
     var len = socklen_t(MemoryLayout<sockaddr_in>.size)
     let bound = withUnsafeMutablePointer(to: &addr) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) == 0 && getsockname(fd, $0, &len) == 0 }
@@ -493,7 +494,7 @@ func portIsFree(_ port: Int) -> Bool {
     var addr = sockaddr_in()
     addr.sin_family = sa_family_t(AF_INET)
     addr.sin_port = in_port_t(UInt16(port).bigEndian)
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
     return withUnsafePointer(to: &addr) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
     } == 0

@@ -12,6 +12,8 @@
 - **Renders look like an iPhone's.** Text has iOS's width, line height and weight, semantic colors have iOS's values in light and dark mode, and pictures are 3x and sRGB with glass, active buttons and a status bar. A sheet comes up from the bottom edge, below the status bar. Phone canvases get the phone idiom by default (`--idiom pad` for the old way). Hosts are light whatever the Mac is set to.
 - **`"isolate": true` closes more.** A host writes only its slot's home and socket (before: the whole slot, and everything outside the user's home, `/tmp` and `/Volumes`), saves preferences only under its slot's id, reads no temporary folder of the user, and connects to nothing but its own port and socket, so no DNS and no other program's Unix socket. iCloud, push, Apple events, LaunchServices registration and signals to other programs are denied. The UI test runner has the same profile, plus its artifacts.
 - **`simless frames`** takes a series of pictures while an animation runs, each with its time.
+- **A render host starts when another program uses its port.** The check for a free port looked only at 127.0.0.1, but the host's listener also can't have a port that an outgoing connection of another program uses. The host then never answered.
+- **Pictures count the safe area once.** Some screens were drawn too low, by the height of the status bar.
 
 ## 0.8.0 (2026-12-13)
 

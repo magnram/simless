@@ -215,6 +215,16 @@ enum HomeIndicator {
 /// SwiftUI puts a sheet in the middle of the screen on the Mac (placement 2), as a form sheet is on an
 /// iPad; on an iPhone every sheet comes up from the bottom edge, which is UIKit's own choice (0).
 enum Sheets {
+    /// While the root view's own insets are worked out.
+    private static var forRoot = false
+    private static var root: UIViewController? { (UIAutomation.renderWindow ?? Picture.source)?.rootViewController }
+    private static func withoutWindow<T>(_ body: () -> T) -> T {
+        let outer = forRoot
+        forRoot = true
+        defer { forRoot = outer }
+        return body()
+    }
+
     static func install() {
         typealias Set = @convention(c) (UIPresentationController, Selector, Int) -> Void
         for name in ["setPreferredPlacement:", "_setPreferredPlacement:"] {
@@ -228,11 +238,26 @@ enum Sheets {
         }
         // A sheet ends below the status bar, which it asks the window about. The render window is the Mac's and has
         // no safe area; its root has the device's as additional insets.
+        // That root itself works its insets out from the window's, by way of the views it is in, and must not get them twice.
+        typealias InSuperview = @convention(c) (UIView, Selector, UIView?) -> UIEdgeInsets
+        Look.replace(UIView.self, "_safeAreaInsetsInSuperview:", InSuperview.self) { original, sel in
+            { view, superview in
+                guard Thread.isMainThread, let own = root?.viewIfLoaded, own.isDescendant(of: view) else { return original(view, sel, superview) }
+                return withoutWindow { original(view, sel, superview) }
+            } as @convention(block) (UIView, UIView?) -> UIEdgeInsets
+        }
+        typealias Update = @convention(c) (UIViewController, Selector) -> Void
+        Look.replace(UIViewController.self, "_updateContentOverlayInsetsFromParentIfNecessary", Update.self) { original, sel in
+            { controller in
+                guard Thread.isMainThread, root === controller else { return original(controller, sel) }
+                withoutWindow { original(controller, sel) }
+            } as @convention(block) (UIViewController) -> Void
+        }
         typealias Insets = @convention(c) (UIWindow, Selector) -> UIEdgeInsets
         Look.replace(UIWindow.self, "safeAreaInsets", Insets.self) { original, sel in
             { window in
                 let own = original(window, sel)
-                guard own == .zero, let root = (window === UIAutomation.renderWindow ? window : Picture.source)?.rootViewController else { return own }
+                guard own == .zero, !forRoot, let root = (window === UIAutomation.renderWindow ? window : Picture.source)?.rootViewController else { return own }
                 return window === UIAutomation.renderWindow || Picture.isSnapshot(window) ? root.additionalSafeAreaInsets : own
             } as @convention(block) (UIWindow) -> UIEdgeInsets
         }
