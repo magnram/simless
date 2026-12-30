@@ -33,7 +33,7 @@ enum RenderHost {
             guard isPending(slot) else { return slot }
             // A build that failed or stopped halfway may have replaced part of the last good one.
             guard BuildState.load(ws) != nil else {
-                throw SimlessError("no build to show: the last one failed, and the one before it was for unit tests only. Run `simless up`")
+                throw SimlessError("no build to show: the last one failed or isn't done, and the one before it was for unit tests only. Run `simless up`")
             }
             let t = now()
             Log.step("the last build was for unit tests only: making its previews and render host")

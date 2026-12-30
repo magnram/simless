@@ -503,12 +503,8 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false) th
     // agent's garbage collection never mistakes it for an orphan.
     try mkdirp(ws.work)
     try ws.root.write(toFile: "\(ws.work)/worktree.txt", atomically: true, encoding: .utf8)
-    let previousSnapshot = try? Data(contentsOf: URL(fileURLWithPath: ws.snapshotPath))
-    let sourcesID = try ws.snapshotSources()
-    // What this build is built from, as of its start (recorded once it succeeds).
-    let inputs = BuildState.current(ws, previous: BuildState.load(ws) ?? [:])
+    let (previousSnapshot, sourcesID, inputs) = try BuildState.begin(ws)
     Log.step("sources read in \(secs(t))")
-    try? FileManager.default.removeItem(atPath: BuildState.path(ws))
     // Local packages' tests: the scheme's build-for-testing usually builds them
     // with the app. Sources as of now, for marking those bundles current.
     let packages = Packages.testTargets(ws: ws)

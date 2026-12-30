@@ -32,18 +32,18 @@ extension Workspace {
         var texts: [String] = []
         /// Adds the file, and the ones an xcconfig includes. False when one can't be read or found.
         var added = Set<String>()
-        func add(_ file: String) -> Bool {
+        func add(_ file: String, isConfig: Bool = false) -> Bool {
             guard added.insert(file).inserted else { return true }
             guard let data = FileManager.default.contents(atPath: file), let text = String(data: data, encoding: .utf8) else { return false }
             parts.append("\(file) \(Self.sha(data))")
             texts.append(text)
-            guard file.hasSuffix(".xcconfig") else { return true }
+            guard isConfig || file.hasSuffix(".xcconfig") else { return true }
             for include in Self.includes(text) {
                 guard !include.path.contains("<"), !include.path.contains("$") else { return false }
                 let dirs = [(file as NSString).deletingLastPathComponent, projectDir]
                 let places = include.path.hasPrefix("/") ? [include.path] : dirs.map { "\($0)/\(include.path)" }
                 if let found = places.first(where: exists) {
-                    guard add(URL(fileURLWithPath: found).standardizedFileURL.path) else { return false }
+                    guard add(URL(fileURLWithPath: found).standardizedFileURL.path, isConfig: true) else { return false }
                 } else if include.optional { parts.append("no \(include.path)") } else { return false }
             }
             return true
@@ -59,7 +59,7 @@ extension Workspace {
         if let extra = environment["XCODE_XCCONFIG_FILE"], !extra.isEmpty {
             // Its path too: `add` skips one that is among the project's files already.
             parts.append("XCODE_XCCONFIG_FILE \(extra)")
-            guard add(extra) else { return nil }
+            guard add(extra, isConfig: true) else { return nil }
         }
         // Xcode takes a setting nothing defines from the environment.
         var names = Set(["SIMLESS_TEAM", "PRODUCT_MODULE_NAME", "PRODUCT_NAME", "PRODUCT_BUNDLE_IDENTIFIER", "IPHONEOS_DEPLOYMENT_TARGET",

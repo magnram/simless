@@ -19,6 +19,19 @@ enum BuildState {
     static let fileName = "build-inputs.json"
     static func path(_ ws: Workspace) -> String { "\(ws.work)/\(fileName)" }
 
+    /// Starts a build: its sources replace the last build's snapshot, whose record goes. In one step under the build
+    /// folder's lock, so `RenderHost.finish` never shows the last build with the previews of these sources.
+    /// The inputs are as of now; they are recorded once the build succeeds.
+    static func begin(_ ws: Workspace) throws -> (previousSnapshot: Data?, sourcesID: String, inputs: [String: Entry]) {
+        try ws.withBuildFolder {
+            let previousSnapshot = try? Data(contentsOf: URL(fileURLWithPath: ws.snapshotPath))
+            let sourcesID = try ws.snapshotSources()
+            let inputs = current(ws, previous: load(ws) ?? [:])
+            try? FileManager.default.removeItem(atPath: path(ws))
+            return (previousSnapshot, sourcesID, inputs)
+        }
+    }
+
     /// Folders under the project and the local packages that aren't build inputs.
     private static let skipped: Set<String> = [".git", ".build", ".swiftpm", "DerivedData", "build", "Pods", "node_modules", "xcuserdata"]
 

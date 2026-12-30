@@ -71,6 +71,26 @@ final class RenderHostTests: MadeUpCacheTestCase {
         XCTAssertThrowsError(try Native.requirePrepared(slot))
     }
 
+    /// A new build starts while the host of the last one is being made.
+    func testANewBuildWaitsWithItsSourcesUntilTheHostIsMade() throws {
+        try "// one".write(toFile: file, atomically: true, encoding: .utf8)
+        BuildState.save(ws, try BuildState.begin(ws).inputs)
+        try "// two".write(toFile: file, atomically: true, encoding: .utf8)
+        let begun = expectation(description: "the new build began")
+        try ws.withBuildFolder {
+            DispatchQueue.global().async { [ws] in
+                do { _ = try BuildState.begin(ws!) } catch { XCTFail("\(error)") }
+                begun.fulfill()
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+            XCTAssertEqual(ws.snapshotText(of: file), "// one")
+            XCTAssertNotNil(BuildState.load(ws))
+        }
+        wait(for: [begun], timeout: 10)
+        XCTAssertEqual(ws.snapshotText(of: file), "// two")
+        XCTAssertNil(BuildState.load(ws), "the last build would pass for one of the new sources")
+    }
+
     func testASlotWithTheLastBuildIsUsedAsItIs() throws {
         XCTAssertEqual(try preparedSlot(ws).slotID, slot.slotID)
         XCTAssertEqual(try RenderHost.finish(ws).slotID, slot.slotID)

@@ -66,6 +66,13 @@ final class KeptSettingsTests: MadeUpCacheTestCase {
         try changed("XCODE_XCCONFIG_FILE", key(extra))
         try write("extra/More.xcconfig", "X = 2")
         try changed("what XCODE_XCCONFIG_FILE includes", key(extra))
+        try write("extra/Extra.conf", "#include \"More.conf\"")
+        try write("extra/More.conf", "#include \"Last.conf\"")
+        try write("extra/Last.conf", "X = 1")
+        let conf = ["XCODE_XCCONFIG_FILE": "\(root)/extra/Extra.conf"]
+        try changed("an override with another extension", key(conf))
+        try write("extra/Last.conf", "X = 2")
+        try changed("what it includes", key(conf))
         // Both are among the project's own files, whose contents are in every key.
         for name in ["One", "Two"] { try write("repo/ios/Config/\(name).xcconfig", "PRODUCT_NAME = \(name)") }
         try changed("new xcconfig files", key())
