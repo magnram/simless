@@ -117,11 +117,14 @@ enum Cleanup {
         /// Removes these slots and their worktrees' builds, but no slot in use (and nothing of its worktree).
         func remove(_ slots: [SlotRecord], _ why: (SlotRecord) -> String) throws {
             for (worktree, group) in Dictionary(grouping: slots, by: \.worktree) where !group.contains(where: { isLive($0.slotID, worktree: worktree) }) {
+                let work = Paths.workDir(forWorktree: worktree)
+                guard let lock = holdBuilds(work) else { continue }
+                defer { lock.unlock() }
                 var removed: [String] = []
                 for slot in group where try removeUnused(slot, { Log.step("cleaning up \(slot.slotID): \(why(slot))") }) { removed.append(slot.slotID) }
                 state.slots.removeAll { removed.contains($0.slotID) }
                 if !removed.isEmpty { try state.save() }
-                if removed.count == group.count { removeBuilds(Paths.workDir(forWorktree: worktree)) }
+                if removed.count == group.count { try? FileManager.default.removeItem(atPath: work) }
             }
         }
         try remove(state.slots.filter { goneForGood($0.worktree) }) { "worktree \($0.worktree) no longer exists" }
@@ -156,10 +159,18 @@ enum Cleanup {
         return FileLock(path: "\(Paths.locks)/build-\(hash).lock")
     }
 
-    /// Fork: removes a worktree's builds, unless a command builds there or copies from them. Whether they're gone.
+    /// Fork: that lock, or nil when a command builds there or copies from the builds. Whoever removes a worktree's slots
+    /// and builds takes it before the first slot goes: builds left without their slots would pass for current. It is
+    /// never waited for, since the one who holds it may wait for the "state" lock.
+    static func holdBuilds(_ workDir: String) -> FileLock? {
+        guard let lock = buildLock(workDir), lock.tryExclusive() else { return nil }
+        return lock
+    }
+
+    /// Fork: removes the builds of a worktree without slots, unless they're in use. Whether they're gone.
     @discardableResult
     static func removeBuilds(_ workDir: String) -> Bool {
-        guard let lock = buildLock(workDir), lock.tryExclusive() else { return false }
+        guard let lock = holdBuilds(workDir) else { return false }
         defer { lock.unlock() }
         try? FileManager.default.removeItem(atPath: workDir)
         return !exists(workDir)
@@ -249,12 +260,15 @@ enum Cleanup {
                 var state = try GlobalState.load()
                 let slots = slots(state)
                 // Fork: a test longer than an hour leaves the folder's time old, so look at what runs too.
-                guard isOld(dir), !slots.contains(where: { isLive($0.slotID, worktree: $0.worktree) }) else { return }
+                guard isOld(dir), !slots.contains(where: { isLive($0.slotID, worktree: $0.worktree) }), let lock = holdBuilds(dir) else { return }
+                defer { lock.unlock() }
                 let owner = (try? String(contentsOfFile: "\(dir)/worktree.txt", encoding: .utf8)) ?? dir
                 let removed = Set(try slots.filter { try removeUnused($0) }.map(\.slotID))
                 state.slots.removeAll { removed.contains($0.slotID) }
                 try state.save()
-                guard removed.count == slots.count, removeBuilds(dir) else { return }
+                guard removed.count == slots.count else { return }
+                try? FileManager.default.removeItem(atPath: dir)
+                guard !exists(dir) else { return }
                 total -= freed
                 Log.step(String(format: "disk: simless was over %.0f GB, freed %.1f GB of builds for %@ (used least recently)", limit, freed, owner))
             }
@@ -392,16 +406,21 @@ enum Cleanup {
             }
             print("removed all simless hosts, slots and caches (\(Paths.cache))")
         } else {
-            let ws = try Workspace.load()
-            let settings = try? ws.settings()
-            // The render slot and its test and UI-test siblings.
-            for slot in try GlobalState.load().slots where settings.map({ $0.bundleID == slot.bundleBase }) ?? false && slot.worktree == ws.root {
-                guard try removeUnused(slot) else { throw SimlessError("another simless command uses \(slot.slotID); wait for it, then run this again") }
-                try GlobalState.release(slot)
-            }
-            guard removeBuilds(ws.work) else { throw SimlessError("another simless command builds here or copies this build's packages; wait for it, then run this again") }
-            removeGenerated(ws: ws)
+            try clean(try Workspace.load())
             print("removed this worktree's host, slot and build cache")
         }
+    }
+
+    static func clean(_ ws: Workspace) throws {
+        guard let lock = holdBuilds(ws.work) else { throw SimlessError("another simless command builds here or copies this build's packages; wait for it, then run this again") }
+        defer { lock.unlock() }
+        let settings = try? ws.settings()
+        // The render slot and its test and UI-test siblings.
+        for slot in try GlobalState.load().slots where settings.map({ $0.bundleID == slot.bundleBase }) ?? false && slot.worktree == ws.root {
+            guard try removeUnused(slot) else { throw SimlessError("another simless command uses \(slot.slotID); wait for it, then run this again") }
+            try GlobalState.release(slot)
+        }
+        try? FileManager.default.removeItem(atPath: ws.work)
+        removeGenerated(ws: ws)
     }
 }

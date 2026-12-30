@@ -95,12 +95,18 @@ final class SizeCheckTests: MadeUpCacheTestCase {
         try Data(count: 2_000_000).write(to: URL(fileURLWithPath: "\(ws.work)/product"))
         FileManager.default.createFile(atPath: "\(ws.work)/last-used", contents: nil)
         try age("\(ws.work)/last-used", 7200)
+        let slot = try makeSlot(1, worktree: ws.root)
+        try saveState([slot])
         try ws.withBuildFolder {
             XCTAssertFalse(Cleanup.removeBuilds(ws.work))
             try Cleanup.enforceDiskLimit(keeping: current)
             XCTAssertTrue(exists("\(ws.work)/product"))
+            XCTAssertTrue(exists(slot.dir), "a build without its slot")
+            XCTAssertEqual(try GlobalState.load().slots.map(\.slotID), [slot.slotID])
         }
         try Cleanup.enforceDiskLimit(keeping: current)
         XCTAssertFalse(exists(ws.work))
+        XCTAssertFalse(exists(slot.dir))
+        XCTAssertEqual(try GlobalState.load().slots.map(\.slotID), [])
     }
 }
