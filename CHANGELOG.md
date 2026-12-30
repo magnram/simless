@@ -18,6 +18,7 @@
 - **`simless film`** films what a step sets off, at 60 frames for each second of the animation however long a picture takes: numbered frames, a contact sheet, a film, and a text that says when each element starts and stops moving and its largest step between two frames, so an animation that is missing shows. SwiftUI's animations, UIKit's, sheets, pushes and tab changes play as on an iPhone.
 - **`simless test --allow-local-port <port>`** lets a run's unit test hosts reach one TCP port on this Mac, for tests against a local server. It is off by default, and never for renders or UI tests. `tests.needsLocalPort` in `.simless.json` marks the tests that run only with it.
 - **A run of only unit tests makes no render host and compiles no previews.** The first command that shows a screen makes them from that build. The host of an earlier build is stopped, and never shown for the new one.
+- **Build settings are kept between builds** until the project file, a scheme, an xcconfig file or one it includes, `Package.resolved`, a package manifest, `XCODE_XCCONFIG_FILE`, an environment variable they use, or Xcode changes. When simless can't tell, it reads them again.
 
 ## 0.8.0 (2026-12-13)
 

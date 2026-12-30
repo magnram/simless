@@ -349,6 +349,8 @@ struct Workspace {
     /// simless: ad hoc in the native mode, with the team wildcard profile in dfi).
     func build(kitInApp: Bool) throws {
         let project = try buildProject()
+        // Before the build: an edit while it runs gives another key next time.
+        let settingsKey = settingsKey()
         let exclusion = Self.fixturesExclusion(kitInApp: kitInApp, fixturesFile: config.fixturesFile)
         try mkdirp(work)
         // Lets garbage collection find build caches whose worktree is gone.
@@ -376,8 +378,11 @@ struct Workspace {
             }
             Log.step("built in \(secs(t))")
         } }
+        if hasSettings(for: settingsKey) { return Log.step("build settings kept: nothing they depend on has changed") }
         let settingsStart = now()
+        forgetSettingsKey()
         try captureSettings(project: project)
+        recordSettings(for: settingsKey)
         Log.step("build settings read in \(secs(settingsStart))")
     }
 
