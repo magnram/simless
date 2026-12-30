@@ -66,6 +66,26 @@ final class SizeCheckTests: MadeUpCacheTestCase {
         XCTAssertFalse(Cleanup.isCheckDue(Cleanup.totalCheckedMarker))
     }
 
+    /// A script can set `last-used` ahead to keep a build it needs for some days. The check itself is no use of the worktree.
+    func testABuildWithALaterTimeIsKeptAndTheCheckLeavesTheTimeAlone() throws {
+        let kept = try workspace("kept", diskLimitGB: 0.001), current = try workspace("current", diskLimitGB: 0.001)
+        XCTAssertEqual(Cleanup.diskLimitGB(current), 0.001)
+        for ws in [kept, current] {
+            try Data(count: 2_000_000).write(to: URL(fileURLWithPath: "\(ws.work)/product"))
+            FileManager.default.createFile(atPath: "\(ws.work)/last-used", contents: nil)
+            try age("\(ws.work)/last-used", -3 * 86_400)
+        }
+        try Cleanup.checkSizes(try Workspace.load(at: current.root), afterFirstBuild: true)
+        for ws in [kept, current] {
+            XCTAssertTrue(exists("\(ws.work)/product"))
+            XCTAssertGreaterThan(mtime("\(ws.work)/last-used"), Date().timeIntervalSinceReferenceDate + 2 * 86_400)
+        }
+        // Not ahead any more: it goes like the others.
+        try age("\(kept.work)/last-used", 7200)
+        try Cleanup.checkSizes(try Workspace.load(at: current.root), afterFirstBuild: true)
+        XCTAssertFalse(exists(kept.work))
+    }
+
     func testTheRunDoesNotFailWhenTheProcessCannotStart() throws {
         Cleanup.checkSizesAfterTests(try workspace("a"), built: .first) { _ in throw SimlessError("no") }
     }
