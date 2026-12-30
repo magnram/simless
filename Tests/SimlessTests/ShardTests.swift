@@ -54,6 +54,13 @@ final class ShardTests: XCTestCase {
         XCTAssertEqual(new, ["AppTests/A": 3, "AppTests/B": 4, "KitTests/K": 2])
     }
 
+    func testALeftOutTestKeepsTheLongerTimeOfItsClass() {
+        let old = ["AppTests/A": 5.0, "AppTests/B": 9.0, "AppTests/Gone": 1.0]
+        let new = TestEngine.classSeconds(old, tests: ["AppTests/A/testX": 1, "AppTests/C/testZ": 4], whole: ["AppTests"],
+                                          leftOut: ["AppTests/A/testY", "AppTests/B/testZ"])
+        XCTAssertEqual(new, ["AppTests/A": 5, "AppTests/B": 9, "AppTests/C": 4])
+    }
+
     func testAgentsWaitTwoMinutesForATest() {
         XCTAssertEqual(TestEngine.defaultTimeout(Args(["test", "--agent"])), 120)
         XCTAssertEqual(TestEngine.defaultTimeout(Args(["test"])), ProcessInfo.processInfo.environment["SIMLESS_AGENT"] == "1" ? 120 : 600)

@@ -395,13 +395,21 @@ enum TestEngine {
     }
 
     /// The old times with those of the targets in `whole` replaced: a run of a few tests says nothing about the rest.
-    static func classSeconds(_ old: [String: Double], tests: [String: Double], whole: Set<String>) -> [String: Double] {
+    /// A class with a test in `leftOut` keeps its old time when that is longer.
+    static func classSeconds(_ old: [String: Double], tests: [String: Double], whole: Set<String>, leftOut: [String] = []) -> [String: Double] {
         var out = old.filter { !whole.contains(targetName($0.key)) }
         for (id, seconds) in tests where whole.contains(targetName(id)) {
-            let parts = id.split(separator: "/")
-            if parts.count >= 3 { out["\(parts[0])/\(parts[1])", default: 0] += seconds }
+            if let name = className(id) { out[name, default: 0] += seconds }
+        }
+        for name in Set(leftOut.compactMap(className)) {
+            if let before = old[name] { out[name] = max(before, out[name] ?? 0) }
         }
         return out.mapValues { ($0 * 1000).rounded() / 1000 }
+    }
+
+    private static func className(_ id: String) -> String? {
+        let parts = id.split(separator: "/")
+        return parts.count >= 3 ? "\(parts[0])/\(parts[1])" : nil
     }
 
     private static func targetName(_ id: String) -> String { String(id.split(separator: "/").first ?? "") }
@@ -443,7 +451,8 @@ enum TestEngine {
         }
         // The last run can have been one class, so its results alone don't list a target.
         let history = lastClassSeconds(ws)
-        for id in history.keys { out[targetName(id), default: []].append(id) }
+        let names = Set(targets.map(\.name))
+        for id in history.keys where names.contains(targetName(id)) { out[targetName(id), default: []].append(id) }
         for t in targets where !history.keys.contains(where: { targetName($0) == t.name }) {
             let dir = "\(ws.projectDir)/\(t.name)"
             guard let e = FileManager.default.enumerator(atPath: dir) else { continue }
@@ -758,12 +767,16 @@ enum TestEngine {
         let wholeTargets = Set(filters.isEmpty ? Array(result.spans.keys) : filters.filter { !$0.contains("/") })
         if !wholeTargets.isEmpty, !result.spans.isEmpty {
             let path = historyPath(ws)
-            var history = history(at: path)
-            if filters.isEmpty { history["targetSeconds"] = out["targetSeconds"] }
-            let tests = Dictionary(result.seconds.map { (session.userID($0.key), $0.value) }, uniquingKeysWith: +)
-            history["classSeconds"] = classSeconds(history["classSeconds"] as? [String: Double] ?? [:], tests: tests, whole: wholeTargets)
-            try? mkdirp((path as NSString).deletingLastPathComponent)
-            try? JSONSerialization.data(withJSONObject: history).write(to: URL(fileURLWithPath: path), options: .atomic)
+            let seconds = Dictionary(result.seconds.map { (session.userID($0.key), $0.value) }, uniquingKeysWith: +)
+            let leftOut = selected.filter { ["excluded", "not-run", "crashed"].contains(tests[$0]?["status"] as? String ?? "") }
+            // Runs in other worktrees write the same file.
+            try? withLock("test-history") {
+                var history = history(at: path)
+                if filters.isEmpty { history["targetSeconds"] = out["targetSeconds"] }
+                history["classSeconds"] = classSeconds(history["classSeconds"] as? [String: Double] ?? [:], tests: seconds, whole: wholeTargets, leftOut: leftOut)
+                try mkdirp((path as NSString).deletingLastPathComponent)
+                try JSONSerialization.data(withJSONObject: history).write(to: URL(fileURLWithPath: path), options: .atomic)
+            }
         }
         return outcome
     }
