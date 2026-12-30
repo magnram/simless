@@ -253,7 +253,7 @@ enum TestEngine {
         let wantedHosts = args.values["--hosts"].flatMap(Int.init)
             ?? defaultHosts(targetCount: targets.count, config: config, share: share, classes: splittable.values.map(\.count).max() ?? 0)
         let groups = partition(targets, into: max(1, min(wantedHosts, targets.count)), weights: lastTargetSeconds(ws))
-        let shards = shard(groups, hosts: wantedHosts, classes: splittable, weights: lastTargetSeconds(ws))
+        let shards = shard(groups, hosts: wantedHosts, classes: splittable, weights: lastTargetSeconds(ws), classWeights: lastClassSeconds(ws))
         var slots = [firstSlot]
         for i in 1..<max(1, shards.count) { slots.append(try RuntimeHost.slot(kind: "test\(i + 1)", ws: ws)) }
         // The plan and why, every time: a run on fewer hosts than usual should say so.
@@ -385,6 +385,27 @@ enum TestEngine {
         return [:]
     }
 
+    /// Seconds per test class ("Target/Class"), from the last run that took its target whole.
+    static func lastClassSeconds(_ ws: Workspace) -> [String: Double] {
+        history(at: historyPath(ws))["classSeconds"] as? [String: Double] ?? [:]
+    }
+
+    static func history(at path: String) -> [String: Any] {
+        FileManager.default.contents(atPath: path).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    /// The old times with those of the targets in `whole` replaced: a run of a few tests says nothing about the rest.
+    static func classSeconds(_ old: [String: Double], tests: [String: Double], whole: Set<String>) -> [String: Double] {
+        var out = old.filter { !whole.contains(targetName($0.key)) }
+        for (id, seconds) in tests where whole.contains(targetName(id)) {
+            let parts = id.split(separator: "/")
+            if parts.count >= 3 { out["\(parts[0])/\(parts[1])", default: 0] += seconds }
+        }
+        return out.mapValues { ($0 * 1000).rounded() / 1000 }
+    }
+
+    private static func targetName(_ id: String) -> String { String(id.split(separator: "/").first ?? "") }
+
     /// Target times kept per repository (by its origin, else its folder), outside
     /// the build cache: they survive `simless clean`, and a new worktree of the
     /// same repository spreads its first run well too.
@@ -408,7 +429,7 @@ enum TestEngine {
     }
 
     /// Each target's test classes ("Target/Class"), for targets a run takes whole:
-    /// from the last run's results, else from the sources.
+    /// from the last whole run and the last run's results, else from the sources.
     static func shardableClasses(_ targets: [Target], ws: Workspace, whole: Bool) -> [String: [String]] {
         guard whole else { return [:] }
         var out: [String: [String]] = [:]
@@ -420,7 +441,10 @@ enum TestEngine {
                 out[String(parts[0]), default: []].append("\(parts[0])/\(parts[1])")
             }
         }
-        for t in targets where out[t.name] == nil {
+        // The last run can have been one class, so its results alone don't list a target.
+        let history = lastClassSeconds(ws)
+        for id in history.keys { out[targetName(id), default: []].append(id) }
+        for t in targets where !history.keys.contains(where: { targetName($0) == t.name }) {
             let dir = "\(ws.projectDir)/\(t.name)"
             guard let e = FileManager.default.enumerator(atPath: dir) else { continue }
             var classes = Set<String>()
@@ -440,16 +464,17 @@ enum TestEngine {
                     }
                 }
             }
-            out[t.name] = classes.sorted()
+            out[t.name, default: []] += classes.sorted()
         }
         return out.mapValues { Array(Set($0)).sorted() }
     }
 
     /// Hosts beyond one per target go to the targets that take longest, split
-    /// by class: the classes weighed by their tests' last times (or counted).
+    /// by class: the longest first onto the lightest host (or counted, without times).
     /// The first host of a split target runs everything the others don't, so a
     /// class nobody listed (or a test outside a class) still runs.
-    static func shard(_ groups: [[Target]], hosts: Int, classes: [String: [String]], weights: [String: Double]) -> [Shard] {
+    static func shard(_ groups: [[Target]], hosts: Int, classes: [String: [String]], weights: [String: Double],
+                      classWeights: [String: Double] = [:]) -> [Shard] {
         var shards = groups.map { Shard(targets: $0) }
         var spare = hosts - shards.count
         while spare > 0 {
@@ -461,14 +486,29 @@ enum TestEngine {
             let list = classes[t.name] ?? []
             let parts = min(spare + 1, list.count / 2)
             guard parts > 1 else { break }
-            var buckets = Array(repeating: [String](), count: parts)
-            for (n, c) in list.enumerated() { buckets[n % parts].append(c) }
+            let buckets = spread(list, into: parts, weights: classWeights)
             let others = buckets.dropFirst().flatMap { $0 }
             shards[i] = Shard(targets: [t], classes: nil, skip: others)
             for b in buckets.dropFirst() { shards.append(Shard(targets: [t], classes: b)) }
             spare -= parts - 1
         }
         return shards
+    }
+
+    /// Classes without a time count as a typical one. With no times at all, each host gets as many.
+    static func spread(_ classes: [String], into count: Int, weights: [String: Double]) -> [[String]] {
+        let known = classes.compactMap { weights[$0] }.sorted()
+        let typical = known.isEmpty ? 1 : known[known.count / 2]
+        // Even a class that takes no time costs a little, so they don't all land on one host.
+        let load = { (c: String) in max(weights[c] ?? typical, 0.01) }
+        var buckets = Array(repeating: [String](), count: count)
+        var loads = Array(repeating: 0.0, count: count)
+        for c in classes.sorted(by: { (load($0), $1) > (load($1), $0) }) {
+            let i = loads.indices.min { loads[$0] < loads[$1] }!
+            buckets[i].append(c)
+            loads[i] += load(c)
+        }
+        return buckets
     }
 
     /// Targets spread over `count` groups, the longest first onto the lightest group.
@@ -714,12 +754,16 @@ enum TestEngine {
         ]
         try JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
             .write(to: URL(fileURLWithPath: "\(ws.work)/test-results.json"))
-        // A full run's target times, for the next run's spread (even after a clean).
-        if filters.isEmpty, !result.spans.isEmpty {
-            let history = historyPath(ws)
-            try? mkdirp((history as NSString).deletingLastPathComponent)
-            try? JSONSerialization.data(withJSONObject: ["targetSeconds": out["targetSeconds"] ?? [:]])
-                .write(to: URL(fileURLWithPath: history))
+        // Times for the next run's spread (even after a clean): the targets of a full run, the classes of each whole target.
+        let wholeTargets = Set(filters.isEmpty ? Array(result.spans.keys) : filters.filter { !$0.contains("/") })
+        if !wholeTargets.isEmpty, !result.spans.isEmpty {
+            let path = historyPath(ws)
+            var history = history(at: path)
+            if filters.isEmpty { history["targetSeconds"] = out["targetSeconds"] }
+            let tests = Dictionary(result.seconds.map { (session.userID($0.key), $0.value) }, uniquingKeysWith: +)
+            history["classSeconds"] = classSeconds(history["classSeconds"] as? [String: Double] ?? [:], tests: tests, whole: wholeTargets)
+            try? mkdirp((path as NSString).deletingLastPathComponent)
+            try? JSONSerialization.data(withJSONObject: history).write(to: URL(fileURLWithPath: path), options: .atomic)
         }
         return outcome
     }
