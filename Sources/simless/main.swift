@@ -1025,7 +1025,7 @@ if args.flags.contains("--help") || args.flags.contains("-h") {
 do {
     // Fork: before anything runs, so another command that is asked to open the network block does nothing at all.
     _ = try LocalPort.requested(command: command, arguments: Array(raw.dropFirst()))
-    if !["help", "-h", "--help", "init", "skill", "version", "--version"].contains(command) { try Cleanup.collectGarbage() }
+    if !["help", "-h", "--help", "init", "skill", "version", "--version", Cleanup.sizeCheckCommand].contains(command) { try Cleanup.collectGarbage() }
     // Fork: refuses at once, instead of after a build. With --json the refusal comes as JSON, from the start itself.
     if ["up", "render", "start", "reload", "act", "frames", "test", "calibrate"].contains(command) {
         if args.flags.contains("--json") { try? LaunchGuard.begin() } else { try LaunchGuard.begin() }
@@ -1046,6 +1046,8 @@ do {
     case "down": try cmdDown(args)
     case "agent": try cmdAgent(args)
     case "clean": try Cleanup.clean(all: args.flags.contains("--all"))
+    case Cleanup.sizeCheckCommand:
+        try Cleanup.checkSizes(try Workspace.load(at: args.positional.first ?? ""), afterFirstBuild: args.flags.contains("--first"))
     case "calibrate":
         let ws = try Workspace.load()
         guard ws.findKit() != nil else { throw SimlessError(Calibrate.calibrateNeedsKit) }

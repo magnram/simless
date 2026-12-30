@@ -237,23 +237,24 @@ enum Cleanup {
         let limit = diskLimitGB(current)
         var total = sizeGB(Paths.cache)
         guard total > limit else { return checked(totalCheckedMarker) }
-        try withLock("state") {
-            var state = try GlobalState.load()
-            let work = "\(Paths.cache)/work"
-            let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: work)) ?? []).map { "\(work)/\($0)" }
-                // Not one in use: another session may be testing there right now.
-                .filter { $0 != current.work && Date().timeIntervalSinceReferenceDate - lastUsed($0) > 3600 }
-                .sorted { lastUsed($0) < lastUsed($1) }
-            for dir in dirs where total > limit {
-                let owner = (try? String(contentsOfFile: "\(dir)/worktree.txt", encoding: .utf8)) ?? dir
-                let slots = state.slots.filter { Paths.workDir(forWorktree: $0.worktree) == dir }
+        let work = "\(Paths.cache)/work"
+        let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: work)) ?? []).map { "\(work)/\($0)" }
+            .filter { $0 != current.work && isOld($0) }
+            .sorted { lastUsed($0) < lastUsed($1) }
+        for dir in dirs where total > limit {
+            func slots(_ state: GlobalState) -> [SlotRecord] { state.slots.filter { Paths.workDir(forWorktree: $0.worktree) == dir } }
+            // Fork: measured before the lock, which every simless command waits for.
+            let freed = sizeGB(dir) + slots(try GlobalState.load()).reduce(0) { $0 + sizeGB("\(Paths.slots)/\($1.slotID)") }
+            try withLock("state") {
+                var state = try GlobalState.load()
+                let slots = slots(state)
                 // Fork: a test longer than an hour leaves the folder's time old, so look at what runs too.
-                if slots.contains(where: { isLive($0.slotID, worktree: $0.worktree) }) { continue }
-                let freed = sizeGB(dir) + slots.reduce(0) { $0 + sizeGB("\(Paths.slots)/\($1.slotID)") }
+                guard isOld(dir), !slots.contains(where: { isLive($0.slotID, worktree: $0.worktree) }) else { return }
+                let owner = (try? String(contentsOfFile: "\(dir)/worktree.txt", encoding: .utf8)) ?? dir
                 let removed = Set(try slots.filter { try removeUnused($0) }.map(\.slotID))
                 state.slots.removeAll { removed.contains($0.slotID) }
                 try state.save()
-                guard removed.count == slots.count, removeBuilds(dir) else { continue }
+                guard removed.count == slots.count, removeBuilds(dir) else { return }
                 total -= freed
                 Log.step(String(format: "disk: simless was over %.0f GB, freed %.1f GB of builds for %@ (used least recently)", limit, freed, owner))
             }
@@ -270,9 +271,10 @@ enum Cleanup {
 
     // MARK: - After tests
 
-    /// Fork: measuring what simless keeps reads every file of it, some seconds for 30 GB. `simless up` does it every
-    /// time. A test run that built does it after its results are printed, and at most once an hour, except that the
-    /// first build in a worktree, which adds gigabytes, is always followed by a look at the total.
+    /// Fork: measuring what simless keeps reads every file of it, most of a minute for 30 GB on a busy Mac. `simless up`
+    /// does it every time. A test run that built leaves it to a process of its own, which no command waits for, at most
+    /// once an hour, except that the first build in a worktree, which adds gigabytes, is always followed by a look at
+    /// the total.
     static let sizeCheckInterval: TimeInterval = 3600
     static var totalCheckedMarker: String { "\(Paths.cache)/size-checked" }
     static func cacheCheckedMarker(_ ws: Workspace) -> String { "\(ws.work)/cache-size-checked" }
@@ -289,15 +291,37 @@ enum Cleanup {
     enum TestBuild { case none, again, first }
     static let testBuild = Locked(TestBuild.none)
 
-    /// The checks a test run put off. The run has its result, so a failure here is only a note.
-    static func checkSizesAfterTests(_ ws: Workspace, built: TestBuild = testBuild.value,
-                                     cap: (Workspace) -> Void = capCompileCache, limit: (Workspace) throws -> Void = { try enforceDiskLimit(keeping: $0) }) {
-        guard built != .none else { return }
-        fflush(stdout)
-        if isCheckDue(cacheCheckedMarker(ws)) { cap(ws) }
-        guard built == .first || isCheckDue(totalCheckedMarker) else { return }
-        do { try limit(ws) } catch { Log.info("note: keeping simless under its disk limit failed: \(error)") }
+    /// The command that process runs, with the worktree's root and, after its first build, `--first`.
+    static let sizeCheckCommand = "check-sizes"
+
+    /// Starts the checks a test run put off, when one is due.
+    static func checkSizesAfterTests(_ ws: Workspace, built: TestBuild = testBuild.value, start: ([String]) throws -> Void = startSizeCheck) {
+        guard built != .none, built == .first || isCheckDue(cacheCheckedMarker(ws)) || isCheckDue(totalCheckedMarker) else { return }
+        // The run has its result, so a failure here is only a note.
+        do { try start([sizeCheckCommand, ws.root] + (built == .first ? ["--first"] : [])) } catch {
+            Log.info("note: simless didn't measure its caches: \(error)")
+        }
     }
+
+    static var sizeCheckLog: String { "\(Paths.cache)/size-check.log" }
+
+    private static func startSizeCheck(_ args: [String]) throws {
+        guard let simless = Bundle.main.executableURL?.path else { throw SimlessError("simless's own file wasn't found") }
+        try? FileManager.default.removeItem(atPath: sizeCheckLog)
+        _ = try Native.spawn(simless, args: args, env: ProcessInfo.processInfo.environment, log: sizeCheckLog)
+    }
+
+    /// What that process does. One at a time: the next one finds that nothing is due any more, unless it is for a first build.
+    static func checkSizes(_ ws: Workspace, afterFirstBuild: Bool, cap: (Workspace) -> Void = capCompileCache,
+                           limit: (Workspace) throws -> Void = { try enforceDiskLimit(keeping: $0) }) throws {
+        try withLock("size-check") {
+            if isCheckDue(cacheCheckedMarker(ws)) { cap(ws) }
+            if afterFirstBuild || isCheckDue(totalCheckedMarker) { try limit(ws) }
+        }
+    }
+
+    /// Not used in the last hour: a session may be testing with one that was.
+    private static func isOld(_ workDir: String) -> Bool { Date().timeIntervalSinceReferenceDate - lastUsed(workDir) > 3600 }
 
     private static func lastUsed(_ workDir: String) -> Double {
         exists("\(workDir)/last-used") ? mtime("\(workDir)/last-used") : mtime(workDir)

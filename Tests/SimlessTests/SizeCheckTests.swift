@@ -22,10 +22,15 @@ final class SizeCheckTests: MadeUpCacheTestCase {
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-seconds)], ofItemAtPath: path)
     }
 
-    /// Which checks run after a test run that built this much.
-    private func checks(_ ws: Workspace, _ built: Cleanup.TestBuild) -> [String] {
+    /// Which checks run after a test run that built this much, in the process it starts for them.
+    private func checks(_ ws: Workspace, _ built: Cleanup.TestBuild, cap: ((Workspace) -> Void)? = nil,
+                        limit: ((Workspace) throws -> Void)? = nil) -> [String] {
         var ran: [String] = []
-        Cleanup.checkSizesAfterTests(ws, built: built, cap: { _ in ran.append("cap") }, limit: { _ in ran.append("limit") })
+        Cleanup.checkSizesAfterTests(ws, built: built) { args in
+            XCTAssertEqual(args, [Cleanup.sizeCheckCommand, ws.root] + (built == .first ? ["--first"] : []))
+            try Cleanup.checkSizes(ws, afterFirstBuild: args.contains("--first"), cap: { ran.append("cap"); cap?($0) },
+                                   limit: { ran.append("limit"); try limit?($0) })
+        }
         return ran
     }
 
@@ -52,12 +57,17 @@ final class SizeCheckTests: MadeUpCacheTestCase {
         FileManager.default.createFile(atPath: "\(old.work)/last-used", contents: nil)
         try age("\(old.work)/last-used", 7200)
         Cleanup.checked(Cleanup.totalCheckedMarker)
-        Cleanup.checkSizesAfterTests(current, built: .again)
+        let limit: (Workspace) throws -> Void = { try Cleanup.enforceDiskLimit(keeping: $0) }
+        XCTAssertEqual(checks(current, .again, limit: limit), ["cap"])
         XCTAssertTrue(exists(old.work))
-        Cleanup.checkSizesAfterTests(current, built: .first)
+        XCTAssertEqual(checks(current, .first, limit: limit), ["cap", "limit"])
         XCTAssertFalse(exists(old.work))
         XCTAssertTrue(exists("\(current.work)/product"))
         XCTAssertFalse(Cleanup.isCheckDue(Cleanup.totalCheckedMarker))
+    }
+
+    func testTheRunDoesNotFailWhenTheProcessCannotStart() throws {
+        Cleanup.checkSizesAfterTests(try workspace("a"), built: .first) { _ in throw SimlessError("no") }
     }
 
     func testBuildsInUseAreNotRemoved() throws {

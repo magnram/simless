@@ -19,7 +19,7 @@
 - **`simless test --allow-local-port <port>`** lets a run's unit test hosts reach one TCP port on this Mac, for tests against a local server. It is off by default, and never for renders or UI tests. `tests.needsLocalPort` in `.simless.json` marks the tests that run only with it.
 - **A run of only unit tests makes no render host and compiles no previews.** The first command that shows a screen makes them from that build. The host of an earlier build is stopped, and never shown for the new one.
 - **Build settings are kept between builds** until the project file, a scheme, an xcconfig file or one it includes, `Package.resolved`, a package manifest, `XCODE_XCCONFIG_FILE`, an environment variable they use, or Xcode changes. When simless can't tell, it reads them again.
-- **A test run doesn't wait for the size of simless's caches.** simless measures them after the results are printed, at most once an hour, and always after the first build in a worktree. `simless up` measures them every time, as before. No cleanup removes a worktree's builds while a command builds there.
+- **A test run doesn't wait for the size of simless's caches.** A process of its own measures them after the run, at most once an hour, and always after the first build in a worktree. `simless up` measures them every time, as before. No cleanup removes a worktree's builds while a command builds there.
 - **A new worktree's first build copies the Swift packages** of the newest finished build of the same repository with the same `Package.resolved`, as an APFS clone, instead of fetching and unpacking them. If that fails, Xcode fetches them as before.
 
 ## 0.8.0 (2026-12-13)
