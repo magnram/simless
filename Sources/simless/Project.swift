@@ -568,6 +568,11 @@ struct Workspace {
         return try? String(contentsOfFile: "\(work)/snapshot/\(h).swift", encoding: .utf8)
     }
 
+    /// Fork: every source file's text as of the last full build.
+    func snapshotTexts() -> [String: String] {
+        snapshot().compactMapValues { try? String(contentsOfFile: "\(work)/snapshot/\($0).swift", encoding: .utf8) }
+    }
+
     /// Swift files whose contents differ from the last full build. Content, not
     /// mtime: git checkouts and stashes touch files without changing them.
     func changedSources() -> [String] {

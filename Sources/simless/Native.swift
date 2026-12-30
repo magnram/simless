@@ -46,6 +46,13 @@ enum Native {
     /// Whether the slot was prepared for the native mode (what its launches follow).
     static func isNative(_ slot: SlotRecord) -> Bool { exists(marker(slot)) }
 
+    /// Fork: nothing starts from the slot until `prepare` has put a new build there. The app itself stays, so
+    /// LaunchServices's record of it keeps its location.
+    static func unprepare(_ slot: SlotRecord) throws {
+        unlink(marker(slot))
+        guard !isNative(slot) else { throw SimlessError("could not remove \(marker(slot)): \(String(cString: strerror(errno)))") }
+    }
+
     static func appDir(_ slot: SlotRecord) -> String { "\(slot.dir)/Native" }
     static func home(_ slot: SlotRecord) -> String { "\(slot.dir)/home" }
     private static func marker(_ slot: SlotRecord) -> String { "\(appDir(slot))/.prepared" }

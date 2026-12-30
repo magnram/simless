@@ -119,7 +119,7 @@ enum TestEngine {
         if noBuild { throw SimlessError(staleBuildMessage(count: changed.count, shown: shown)) }
         Log.step("\(changed.count) file(s) changed since the last build (\(shown.joined(separator: ", "))\(changed.count > 3 ? ", ..." : "")): building again before testing")
         do {
-            try cmdUp(Args([]))
+            try cmdUp(Args([]), onlyUnitTests: !ui)
         } catch {
             throw SimlessError("the tests can't run against the files on disk: building them failed, and the last build is older than your edits.\n\(error)")
         }
