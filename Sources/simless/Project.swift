@@ -531,6 +531,10 @@ struct Workspace {
     func snapshotSources() throws -> String {
         var hashes: [String: String] = [:]
         for f in swiftSources() { hashes[f] = Self.digest(f) }
+        let id = sourcesID(hashes)
+        // The fixtures file too, if it lies outside the source folders: `Patch.fixturesFile` asks for it.
+        let fixtures = "\(root)/\(config.fixturesFile)"
+        hashes[fixtures] = Self.digest(fixtures)
         try mkdirp(work)
         try JSONEncoder().encode(hashes).write(to: URL(fileURLWithPath: snapshotPath))
         // A copy of each file as built (APFS clones, by content), so hot reload
@@ -538,7 +542,7 @@ struct Workspace {
         let dir = "\(work)/snapshot"
         try mkdirp(dir)
         for (f, h) in hashes where !exists("\(dir)/\(h).swift") { try? FileManager.default.copyItem(atPath: f, toPath: "\(dir)/\(h).swift") }
-        return sourcesID(hashes)
+        return id
     }
 
     /// After a failed build: the record (and so the copies) of the build the host still runs.

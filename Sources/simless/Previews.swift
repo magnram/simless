@@ -480,7 +480,7 @@ enum Previews {
         let m = try compileLeavingOut(input, alwaysBuild: !slot.kitInBuild) { gen, prelude in
             try Patch.compile(ws: ws, slot: slot, settings: settings, files: gen.texts.keys.sorted(),
                               texts: fixturesText.map { gen.texts.merging([fixtures: $0]) { a, _ in a } } ?? gen.texts, name: "SimlessPreviews", dir: d, prelude: prelude, entry: "        simlessRegisterPreviews(r)",
-                              forNewBuild: true)
+                              forNewBuild: true, asBuilt: asBuilt)
         }
         try save(ws, m)
         if let failure = m.failure { throw SimlessError(failure) }

@@ -88,6 +88,62 @@ final class RenderHostTests: MadeUpCacheTestCase {
         XCTAssertEqual(fullBuildReason(ws: ws, slot: slot, files: [kit], currentRuntime: { "now" }), "SimlessKit added")
     }
 
+    /// `simless clean`, while another worktree copies from the build.
+    func testCleanRemovesNothingWhileTheBuildIsInUse() throws {
+        try ws.withBuildFolder {
+            XCTAssertThrowsError(try Cleanup.clean(ws))
+            XCTAssertTrue(exists(slot.dir))
+            XCTAssertEqual(try GlobalState.load().slots.map(\.slotID), [slot.slotID])
+        }
+        try Cleanup.clean(ws)
+        XCTAssertFalse(exists(slot.dir))
+        XCTAssertFalse(exists(ws.work))
+        XCTAssertEqual(try GlobalState.load().slots.map(\.slotID), [])
+    }
+
+    private func fixtures(_ text: String?) throws -> String {
+        let path = "\(ws.root)/\(ws.config.fixturesFile)"
+        try mkdirp((path as NSString).deletingLastPathComponent)
+        if let text { try text.write(toFile: path, atomically: true, encoding: .utf8) } else { try FileManager.default.removeItem(atPath: path) }
+        return path
+    }
+
+    func testTheFixturesFileIsThatOfTheBuild() throws {
+        // Also when it lies outside the source folders.
+        for dirs in [["Src"], ["Other"]] {
+            ws = Workspace(root: ws.root, config: { var c = ws.config; c.sourceDirs = dirs; return c }())
+            let path = try fixtures("// built")
+            XCTAssertEqual(try ws.snapshotSources(), ws.currentSourcesID())
+            _ = try fixtures(nil)
+            XCTAssertEqual(Patch.fixturesFile(ws: ws, kitInBuild: false, asBuilt: true), path)
+            XCTAssertNil(Patch.fixturesFile(ws: ws, kitInBuild: false))
+            try ws.snapshotSources()
+            _ = try fixtures("// new")
+            XCTAssertNil(Patch.fixturesFile(ws: ws, kitInBuild: false, asBuilt: true))
+            XCTAssertEqual(Patch.fixturesFile(ws: ws, kitInBuild: false), path)
+        }
+    }
+
+    /// What the previews are compiled from. The compiler itself fails: there is no app here.
+    func testLatePreviewsCompileTheFixturesOfTheBuild() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["SIMLESS_SLOW_TESTS"] == "1", "set SIMLESS_SLOW_TESTS=1 to build SimlessRuntime")
+        func compiled() throws -> [String] {
+            _ = try? Previews.build(ws: ws, slot: slot, settings: ws.settings(), asBuilt: true)
+            let dir = Previews.dir(ws), files = try FileManager.default.contentsOfDirectory(atPath: dir)
+            XCTAssertTrue(files.contains { $0.hasSuffix("_entry.swift") })
+            return try files.filter { $0.hasSuffix("_SimlessFixtures.swift") }.map { try String(contentsOfFile: "\(dir)/\($0)", encoding: .utf8) }
+        }
+        _ = try fixtures("// built")
+        try ws.snapshotSources()
+        _ = try fixtures(nil)
+        let texts = try compiled()
+        XCTAssertFalse(texts.isEmpty)
+        XCTAssertTrue(texts.allSatisfy { $0.contains("// built") })
+        try ws.snapshotSources()
+        _ = try fixtures("// new")
+        XCTAssertEqual(try compiled(), [])
+    }
+
     /// Made later, the previews are still those of the app that was built.
     func testPreviewsComeFromTheSourcesAsBuilt() throws {
         let built = "#Preview { Text(\"built\") }\n", gone = "\(ws.root)/Src/Gone.swift", new = "\(ws.root)/Src/New.swift"
