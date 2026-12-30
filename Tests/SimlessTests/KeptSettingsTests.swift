@@ -66,6 +66,10 @@ final class KeptSettingsTests: MadeUpCacheTestCase {
         try changed("XCODE_XCCONFIG_FILE", key(extra))
         try write("extra/More.xcconfig", "X = 2")
         try changed("what XCODE_XCCONFIG_FILE includes", key(extra))
+        // Both are among the project's own files, whose contents are in every key.
+        for name in ["One", "Two"] { try write("repo/ios/Config/\(name).xcconfig", "PRODUCT_NAME = \(name)") }
+        try changed("new xcconfig files", key())
+        for name in ["One", "Two"] { try changed("override \(name)", key(["XCODE_XCCONFIG_FILE": "\(ws.root)/ios/Config/\(name).xcconfig"])) }
         let other = Workspace(root: ws.root, config: { var c = ws.config; c.scheme = "Other"; return c }())
         try changed("scheme", other.settingsKey(environment: [:], xcode: "Xcode 27.3", developerDir: "/none"))
     }

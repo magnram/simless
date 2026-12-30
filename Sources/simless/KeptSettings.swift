@@ -57,7 +57,8 @@ extension Workspace {
         let known = Set(files.map { ($0 as NSString).lastPathComponent })
         guard let named = Self.xcconfigs(namedIn: projectText), named.isSubset(of: known) else { return nil }
         if let extra = environment["XCODE_XCCONFIG_FILE"], !extra.isEmpty {
-            parts.append("XCODE_XCCONFIG_FILE")
+            // Its path too: `add` skips one that is among the project's files already.
+            parts.append("XCODE_XCCONFIG_FILE \(extra)")
             guard add(extra) else { return nil }
         }
         // Xcode takes a setting nothing defines from the environment.
