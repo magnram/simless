@@ -65,13 +65,34 @@ final class TestTargetsTests: MadeUpCacheTestCase {
         XCTAssertEqual(TestTargets.load(ws), .all)
     }
 
-    /// A second build of the same files adds a target. Only bundles that are still in the app count.
+    func testATargetThatOnlyTestTargetsNamesNeedsNoTestTarget() throws {
+        var config = try workspace().config
+        config.testTarget = ""
+        XCTAssertEqual(config.unitTestTargets, ["AppTests", "SnapshotTests"])
+    }
+
+    /// `-only-testing` reaches only the default test plan.
+    func testASchemeWithSeveralTestPlansIsBuiltWhole() throws {
+        let ws = try workspace()
+        let path = "\(folder!)/App.xcodeproj/xcshareddata/xcschemes/App.xcscheme"
+        let plans = ["A", "B"].map { "reference = \"container:\($0).xctestplan\"" }.joined(separator: "\n")
+        try (try String(contentsOfFile: path, encoding: .utf8) + plans).write(toFile: path, atomically: true, encoding: .utf8)
+        XCTAssertNil(try TestTargets.needed(unit: ["AppTests"], ui: nil, ws: ws))
+    }
+
+    /// A second build of the same files adds a target. Only bundles that are still in the app count, and only targets
+    /// that Xcode did build.
     func testBuildsOfTheSameFilesAddUp() throws {
         let ws = try workspace()
         try mkdirp("\(ws.productsIphoneos)/App.app/PlugIns/AppTests.xctest")
+        try mkdirp(ws.products)
+        let run = Dictionary(uniqueKeysWithValues: ["AppTests", "SnapshotTests"].map { ($0, ["BlueprintName": $0, "TestHostPath": "App.app"]) })
+        try PropertyListSerialization.data(fromPropertyList: run, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: "\(ws.products)/App_iphoneos.xctestrun"))
         let after = { (before: TestTargets, targets: Set<String>?) in TestTargets.afterBuild(of: targets, before: before, ws: ws, app: "App.app") }
         XCTAssertEqual(after(.only(["AppTests", "AppUITests"]), ["SnapshotTests"]), .only(["AppTests", "AppUITests", "SnapshotTests"]))
         XCTAssertEqual(after(.only(["SnapshotTests"]), ["AppTests"]), .only(["AppTests"]))
+        XCTAssertEqual(after(.only([]), ["AppTests", "AppUITests"]), .only(["AppTests"]), "Xcode built no UI tests")
         XCTAssertEqual(after(.only(["AppTests"]), nil), .all)
     }
 

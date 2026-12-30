@@ -570,11 +570,16 @@ enum TestEngine {
         return buckets
     }
 
-    /// Targets that took under a twentieth of a host's even share last time. A host each would leave fewer for the large ones.
+    /// The shortest targets that together took under a twentieth of a host's even share last time.
+    /// A host each would leave fewer for the large ones.
     static func smallTargets(_ targets: [Target], hosts: Int, weights: [String: Double]) -> [Target] {
         let total = targets.reduce(0) { $0 + (weights[$1.name] ?? 0) }
         guard hosts > 1, total > 0 else { return [] }
-        return targets.filter { t in weights[t.name].map { $0 < total / Double(hosts) / 20 } ?? false }
+        var sum = 0.0
+        return targets.filter { weights[$0.name] != nil }.sorted { (weights[$0.name]!, $0.name) < (weights[$1.name]!, $1.name) }.prefix { t in
+            sum += weights[t.name]!
+            return sum < total / Double(hosts) / 20
+        }
     }
 
     /// Targets spread over `count` groups, the longest first onto the lightest group.

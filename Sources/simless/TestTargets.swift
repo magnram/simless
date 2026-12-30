@@ -33,23 +33,28 @@ enum TestTargets: Equatable {
         return missing.isEmpty ? nil : missing.sorted().joined(separator: ", ")
     }
 
-    /// The record after a build of `targets` (nil: the whole scheme). `before`: those built from the same files, which
-    /// count only while their bundles are still in the app.
+    /// The record after a build of `targets` (nil: the whole scheme): those that its .xctestrun names. `before`: those
+    /// built from the same files, which count only while their bundles are still in the app.
     static func afterBuild(of targets: Set<String>?, before: TestTargets, ws: Workspace, app: String) -> TestTargets {
         guard let targets else { return .all }
+        let named = Set([false, true].compactMap { ws.appXCTestRun(ui: $0) }.flatMap(Workspace.testTargets(inXCTestRun:))
+            .compactMap { $0["BlueprintName"] as? String })
+        let built = targets.intersection(named)
         // A build of a few targets leaves the others' products in place, but the .xctestrun no longer names them.
-        guard case .only(let kept) = before else { return .only(targets) }
+        guard case .only(let kept) = before else { return .only(built) }
         let ui = UITestEngine.uiTestTargets(ws)
-        return .only(targets.union(kept.filter { ui.contains($0) || exists("\(ws.productsIphoneos)/\(app)/PlugIns/\($0).xctest") }))
+        return .only(built.union(kept.filter { ui.contains($0) || exists("\(ws.productsIphoneos)/\(app)/PlugIns/\($0).xctest") }))
     }
 
     /// The test targets a run needs from the app's build, or nil for the whole scheme: without `testTargets`, for
-    /// `all`, and for a selection with a target that `testTargets` doesn't have. Package tests need none.
+    /// `all`, for a selection with a target that `testTargets` or the scheme's iOS tests don't have, and for a scheme
+    /// with several test plans, since `-only-testing` reaches only the default one. Package tests need none.
     /// `unit` and `ui`: the ids each part selects ([] for everything), or nil when the run doesn't have that part.
     static func needed(unit: [String]?, ui: [String]?, ws: Workspace) throws -> Set<String>? {
         guard ws.config.testTargets?.isEmpty == false else { return nil }
         let target = { (id: String) in String(id.split(separator: "/").first ?? "") }
-        let scheme = Set(SimulatorLane.schemes(ws).filter { $0.value == ws.config.scheme }.keys)
+        guard SimulatorLane.testPlanCount(ws) < 2 else { return nil }
+        let scheme = Set(SimulatorLane.schemes(ws).filter { $0.value == ws.config.scheme && SimulatorLane.platform($0.key, ws: ws) == "iOS" }.keys)
         var out = Set<String>()
         if let unit {
             let packages = Set(Packages.testTargets(ws: ws).flatMap(\.targets))

@@ -38,6 +38,9 @@ final class ShardTests: XCTestCase {
         XCTAssertEqual(small(["AppTests": 67], 4), [])
         XCTAssertEqual(small([:], 4), [])
         XCTAssertEqual(small(["AppTests": 67, "KitTests": 0.8], 1), [])
+        // Many equal targets are spread: only as many as fit in a twentieth of a host's share go together.
+        let many = (0..<200).map { TestEngine.Target(name: "T\($0)", module: "T\($0)", bundle: "") }
+        XCTAssertEqual(TestEngine.smallTargets(many, hosts: 4, weights: Dictionary(uniqueKeysWithValues: many.map { ($0.name, 1) })).count, 2)
     }
 
     func testFewClassesAreNotSplit() {

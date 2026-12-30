@@ -70,7 +70,10 @@ struct Config: Codable {
     }
 
     /// The app's unit-test targets, which a run without a selection covers.
-    var unitTestTargets: [String] { [testTarget] + (testTargets ?? []).filter { $0 != testTarget } }
+    var unitTestTargets: [String] {
+        guard let testTargets, !testTargets.isEmpty else { return [testTarget] }
+        return ([testTarget] + testTargets.filter { $0 != testTarget }).filter { !$0.isEmpty }
+    }
 
     var kitFile: String { "\(kitDir)/SimlessKit.swift" }
     var fixturesFile: String { "\(kitDir)/SimlessFixtures.swift" }

@@ -35,6 +35,13 @@ enum SimulatorLane {
         return out
     }
 
+    /// How many test plans the configured scheme has.
+    static func testPlanCount(_ ws: Workspace) -> Int {
+        let path = "\(ws.root)/\(ws.config.project)/xcshareddata/xcschemes/\(ws.config.scheme).xcscheme"
+        guard let xml = try? String(contentsOfFile: path, encoding: .utf8) else { return 0 }
+        return matches(xml, #"reference = "container:([^"]+\.xctestplan)""#).count
+    }
+
     /// A target's platform from its SDKROOT in the project (iOS when it isn't a
     /// project target, like a local package's tests).
     static func platform(_ target: String, ws: Workspace) -> String {
