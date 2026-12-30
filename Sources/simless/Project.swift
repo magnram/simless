@@ -357,6 +357,7 @@ struct Workspace {
         try root.write(toFile: "\(work)/worktree.txt", atomically: true, encoding: .utf8)
         let tokens = config.buildConcurrency ?? max(1, ProcessInfo.processInfo.activeProcessorCount / 5)
         try withBuildFolder { try withBuildToken(count: tokens) {
+            let copied = SharedPackages.clone(into: self)
             let t = now()
             Log.step("building \(config.scheme) for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
             func run(_ action: String) throws -> Shell.Result {
@@ -370,6 +371,11 @@ struct Workspace {
                 }
             }
             var r = try run("build-for-testing")
+            if r.code != 0, copied, SharedPackages.isPackageFailure(r.out) {
+                Log.step("the build failed on the copied Swift packages; fetching them and building again")
+                Cleanup.trashAndRemove(SharedPackages.folder(work))
+                r = try run("build-for-testing")
+            }
             // A scheme without tests (a generated project's, say) has no test action
             // to build for: build the app alone.
             if r.code != 0, r.out.contains("is not currently configured for the test action") { r = try run("build") }

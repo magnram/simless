@@ -16,7 +16,8 @@ enum BuildState {
         var inode: Int?
     }
 
-    static func path(_ ws: Workspace) -> String { "\(ws.work)/build-inputs.json" }
+    static let fileName = "build-inputs.json"
+    static func path(_ ws: Workspace) -> String { "\(ws.work)/\(fileName)" }
 
     /// Folders under the project and the local packages that aren't build inputs.
     private static let skipped: Set<String> = [".git", ".build", ".swiftpm", "DerivedData", "build", "Pods", "node_modules", "xcuserdata"]
