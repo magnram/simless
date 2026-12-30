@@ -357,6 +357,8 @@ struct Workspace {
     /// `testTargets`: the only test targets to build, or nil for the whole scheme.
     func build(kitInApp: Bool, testTargets: Set<String>? = nil) throws {
         let project = try buildProject()
+        // The settings' key covers scheme files, so one that a stopped build left must not count.
+        TestTargets.removeScheme(self, project: project)
         // Before the build: an edit while it runs gives another key next time.
         let settingsKey = settingsKey()
         let exclusion = Self.fixturesExclusion(kitInApp: kitInApp, fixturesFile: config.fixturesFile)
@@ -368,14 +370,15 @@ struct Workspace {
             let copied = SharedPackages.clone(into: self)
             let t = now()
             Log.step("building \(config.scheme)\(testTargets.map { " with only \($0.sorted().joined(separator: ", "))" } ?? "") for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
-            let only = (testTargets ?? []).sorted().map { "-only-testing:\($0)" }
+            let scheme = try testTargets.map { try TestTargets.writeScheme(self, project: project, only: $0) } ?? config.scheme
+            defer { TestTargets.removeScheme(self, project: project) }
             func run(_ action: String) throws -> Shell.Result {
                 try buildWithCompilationCache { settings in
                     // SIMLESS_BUILD_TIMING=1 adds where the build's time went, by kind of task, at the end of its log.
                     let timing = ProcessInfo.processInfo.environment["SIMLESS_BUILD_TIMING"] == "1" ? ["-showBuildTimingSummary"] : []
                     return try Shell.run(["xcodebuild", action,
-                                 "-project", project, "-scheme", config.scheme, "-configuration", Self.configuration,
-                                 "-destination", destination, "-derivedDataPath", derivedData] + only + timing + settings + exclusion,
+                                 "-project", project, "-scheme", scheme, "-configuration", Self.configuration,
+                                 "-destination", destination, "-derivedDataPath", derivedData] + timing + settings + exclusion,
                                 cwd: root, logPath: buildLog)
                 }
             }

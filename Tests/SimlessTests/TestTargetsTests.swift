@@ -71,29 +71,43 @@ final class TestTargetsTests: MadeUpCacheTestCase {
         XCTAssertEqual(config.unitTestTargets, ["AppTests", "SnapshotTests"])
     }
 
-    /// `-only-testing` reaches only the default test plan.
-    func testASchemeWithSeveralTestPlansIsBuiltWhole() throws {
+    /// A test plan names its own targets, so a copy of the scheme can't leave some out.
+    func testASchemeWithATestPlanIsBuiltWhole() throws {
         let ws = try workspace()
         let path = "\(folder!)/App.xcodeproj/xcshareddata/xcschemes/App.xcscheme"
-        let plans = ["A", "B"].map { "reference = \"container:\($0).xctestplan\"" }.joined(separator: "\n")
-        try (try String(contentsOfFile: path, encoding: .utf8) + plans).write(toFile: path, atomically: true, encoding: .utf8)
+        try (try String(contentsOfFile: path, encoding: .utf8) + #"reference = "container:A.xctestplan""#).write(toFile: path, atomically: true, encoding: .utf8)
         XCTAssertNil(try TestTargets.needed(unit: ["AppTests"], ui: nil, ws: ws))
     }
 
-    /// A second build of the same files adds a target. Only bundles that are still in the app count, and only targets
-    /// that Xcode did build.
+    /// Only targets that Xcode did build count, and a build of the same files keeps those of the last one.
     func testBuildsOfTheSameFilesAddUp() throws {
         let ws = try workspace()
-        try mkdirp("\(ws.productsIphoneos)/App.app/PlugIns/AppTests.xctest")
         try mkdirp(ws.products)
         let run = Dictionary(uniqueKeysWithValues: ["AppTests", "SnapshotTests"].map { ($0, ["BlueprintName": $0, "TestHostPath": "App.app"]) })
         try PropertyListSerialization.data(fromPropertyList: run, format: .xml, options: 0)
-            .write(to: URL(fileURLWithPath: "\(ws.products)/App_iphoneos.xctestrun"))
-        let after = { (before: TestTargets, targets: Set<String>?) in TestTargets.afterBuild(of: targets, before: before, ws: ws, app: "App.app") }
-        XCTAssertEqual(after(.only(["AppTests", "AppUITests"]), ["SnapshotTests"]), .only(["AppTests", "AppUITests", "SnapshotTests"]))
-        XCTAssertEqual(after(.only(["SnapshotTests"]), ["AppTests"]), .only(["AppTests"]))
-        XCTAssertEqual(after(.only([]), ["AppTests", "AppUITests"]), .only(["AppTests"]), "Xcode built no UI tests")
-        XCTAssertEqual(after(.only(["AppTests"]), nil), .all)
+            .write(to: URL(fileURLWithPath: "\(ws.products)/\(TestTargets.schemeName(ws))_iphoneos.xctestrun"))
+        XCTAssertEqual(TestTargets.only(["AppTests"]).adding(["SnapshotTests"]), ["AppTests", "SnapshotTests"])
+        XCTAssertEqual(TestTargets.all.adding(["SnapshotTests"]), ["SnapshotTests"])
+        XCTAssertEqual(TestTargets.afterBuild(of: ["AppTests", "SnapshotTests"], ws: ws), .only(["AppTests", "SnapshotTests"]))
+        XCTAssertEqual(TestTargets.afterBuild(of: ["AppTests", "AppUITests"], ws: ws), .only(["AppTests"]), "Xcode built no UI tests")
+        XCTAssertEqual(TestTargets.afterBuild(of: nil, ws: ws), .all)
+    }
+
+    func testTheSchemeOfABuildHasOnlyTheTargetsItNeeds() throws {
+        let ws = try workspace()
+        let project = "\(folder!)/App.xcodeproj"
+        let reference = { (name: String, file: String) in #"<BuildableReference BuildableName="\#(file)" BlueprintName="\#(name)"/>"# }
+        let entries = [("App", "App.app"), ("AppTests", "AppTests.xctest"), ("SnapshotTests", "SnapshotTests.xctest")]
+            .map { "<BuildActionEntry>\(reference($0.0, $0.1))</BuildActionEntry>" }.joined()
+        let tests = ["AppTests", "SnapshotTests", "AppUITests"].map { "<TestableReference skipped=\"NO\">\(reference($0, "\($0).xctest"))</TestableReference>" }.joined()
+        try "<Scheme><BuildAction><BuildActionEntries>\(entries)</BuildActionEntries></BuildAction><TestAction><Testables>\(tests)</Testables></TestAction></Scheme>"
+            .write(toFile: "\(project)/xcshareddata/xcschemes/App.xcscheme", atomically: true, encoding: .utf8)
+        XCTAssertEqual(try TestTargets.writeScheme(ws, project: project, only: ["AppTests"]), TestTargets.schemeName(ws))
+        let path = TestTargets.schemePath(ws, project: project)
+        let names = try XMLDocument(contentsOf: URL(fileURLWithPath: path)).nodes(forXPath: "//BuildableReference/@BlueprintName").compactMap(\.stringValue)
+        XCTAssertEqual(names, ["App", "AppTests", "AppTests"])
+        TestTargets.removeScheme(ws, project: project)
+        XCTAssertFalse(exists(path))
     }
 
     func testAChangedFileStartsTheRecordAgain() throws {

@@ -505,6 +505,8 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, te
     try mkdirp(ws.work)
     try ws.root.write(toFile: "\(ws.work)/worktree.txt", atomically: true, encoding: .utf8)
     let (previousSnapshot, sourcesID, inputs, builtBefore) = try BuildState.begin(ws)
+    // With those built from the same files: Xcode removes the bundle of a test target that a build leaves out.
+    let testTargets = testTargets.map { builtBefore.adding($0) }
     Log.step("sources read in \(secs(t))")
     // Local packages' tests: the scheme's build-for-testing usually builds them
     // with the app. Sources as of now, for marking those bundles current.
@@ -554,7 +556,7 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, te
     slot.stale = nil
     try GlobalState.update(slot)
     // Last: with this record, the build and the slot's record count as current.
-    try TestTargets.afterBuild(of: testTargets, before: builtBefore, ws: ws, app: settings.wrapperName).save(ws)
+    try TestTargets.afterBuild(of: testTargets, ws: ws).save(ws)
     BuildState.save(ws, inputs)
     // The test hosts get ready while the render host installs and starts.
     let testsReady = DispatchGroup()

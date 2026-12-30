@@ -33,27 +33,64 @@ enum TestTargets: Equatable {
         return missing.isEmpty ? nil : missing.sorted().joined(separator: ", ")
     }
 
-    /// The record after a build of `targets` (nil: the whole scheme): those that its .xctestrun names. `before`: those
-    /// built from the same files, which count only while their bundles are still in the app.
-    static func afterBuild(of targets: Set<String>?, before: TestTargets, ws: Workspace, app: String) -> TestTargets {
-        guard let targets else { return .all }
-        let named = Set([false, true].compactMap { ws.appXCTestRun(ui: $0) }.flatMap(Workspace.testTargets(inXCTestRun:))
-            .compactMap { $0["BlueprintName"] as? String })
-        let built = targets.intersection(named)
-        // A build of a few targets leaves the others' products in place, but the .xctestrun no longer names them.
-        guard case .only(let kept) = before else { return .only(built) }
-        let ui = UITestEngine.uiTestTargets(ws)
-        return .only(built.union(kept.filter { ui.contains($0) || exists("\(ws.productsIphoneos)/\(app)/PlugIns/\($0).xctest") }))
+    /// `targets` and those this build has.
+    func adding(_ targets: Set<String>) -> Set<String> {
+        guard case .only(let built) = self else { return targets }
+        return targets.union(built)
     }
+
+    /// The record after a build of `targets` (nil: the whole scheme): those that its .xctestrun names.
+    static func afterBuild(of targets: Set<String>?, ws: Workspace) -> TestTargets {
+        guard let targets else { return .all }
+        let files = ((try? FileManager.default.contentsOfDirectory(atPath: ws.products)) ?? [])
+            .filter { $0.hasPrefix("\(schemeName(ws))_") && $0.hasSuffix(".xctestrun") }.map { "\(ws.products)/\($0)" }
+        guard let newest = files.max(by: { mtime($0) < mtime($1) }) else { return .only([]) }
+        return .only(targets.intersection(Workspace.testTargets(inXCTestRun: newest).compactMap { $0["BlueprintName"] as? String }))
+    }
+
+    // MARK: - The scheme of such a build
+
+    /// `build-for-testing` builds every test target of its scheme, whatever `-only-testing` says. So a build of a few
+    /// uses a copy of the scheme with only those, in the user's own schemes, for as long as the build runs.
+    static func schemeName(_ ws: Workspace) -> String { "\(ws.config.scheme) (simless tests)" }
+
+    static func schemePath(_ ws: Workspace, project: String) -> String {
+        "\(project)/xcuserdata/\(NSUserName()).xcuserdatad/xcschemes/\(schemeName(ws)).xcscheme"
+    }
+
+    static func writeScheme(_ ws: Workspace, project: String, only targets: Set<String>) throws -> String {
+        let source = URL(fileURLWithPath: "\(project)/xcshareddata/xcschemes/\(ws.config.scheme).xcscheme")
+        let path = schemePath(ws, project: project)
+        try mkdirp((path as NSString).deletingLastPathComponent)
+        try scheme(XMLDocument(contentsOf: source), only: targets).xmlData.write(to: URL(fileURLWithPath: path), options: .atomic)
+        return schemeName(ws)
+    }
+
+    static func removeScheme(_ ws: Workspace, project: String) {
+        try? FileManager.default.removeItem(atPath: schemePath(ws, project: project))
+    }
+
+    static func scheme(_ xml: XMLDocument, only targets: Set<String>) throws -> XMLDocument {
+        for entry in try xml.nodes(forXPath: "//TestableReference | //BuildActionEntry") {
+            guard let built = try entry.nodes(forXPath: "BuildableReference").first as? XMLElement,
+                  built.attribute(forName: "BuildableName")?.stringValue?.hasSuffix(".xctest") == true else { continue }
+            if !targets.contains(built.attribute(forName: "BlueprintName")?.stringValue ?? "") { entry.detach() }
+        }
+        return xml
+    }
+
+    // MARK: - What a run needs
 
     /// The test targets a run needs from the app's build, or nil for the whole scheme: without `testTargets`, for
     /// `all`, for a selection with a target that `testTargets` or the scheme's iOS tests don't have, and for a scheme
-    /// with several test plans, since `-only-testing` reaches only the default one. Package tests need none.
+    /// that isn't shared or has a test plan, which names its targets itself. Package tests need none.
     /// `unit` and `ui`: the ids each part selects ([] for everything), or nil when the run doesn't have that part.
     static func needed(unit: [String]?, ui: [String]?, ws: Workspace) throws -> Set<String>? {
         guard ws.config.testTargets?.isEmpty == false else { return nil }
         let target = { (id: String) in String(id.split(separator: "/").first ?? "") }
-        guard SimulatorLane.testPlanCount(ws) < 2 else { return nil }
+        let shared = "\(ws.root)/\(ws.config.project)/xcshareddata/xcschemes/\(ws.config.scheme).xcscheme"
+        // The dfi mode installs through the whole scheme's .xctestrun.
+        guard ws.native, let xml = try? String(contentsOfFile: shared, encoding: .utf8), Workspace.testPlanReferences(in: xml).isEmpty else { return nil }
         let scheme = Set(SimulatorLane.schemes(ws).filter { $0.value == ws.config.scheme && SimulatorLane.platform($0.key, ws: ws) == "iOS" }.keys)
         var out = Set<String>()
         if let unit {
