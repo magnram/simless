@@ -90,12 +90,16 @@ enum TestEngine {
         // run's answer: they say ok: false while this run goes, and say why
         // when it stops early.
         var files = [unitResults, uiResults]
+        let ok: Bool
         do {
-            try runParts(given, ws: ws) { files = $0 }
+            ok = try runParts(given, ws: ws) { files = $0 }
         } catch {
             for f in files { writeFailure(ws: ws, file: f, reason: "\(error)") }
+            Cleanup.checkSizesAfterTests(ws)
             throw error
         }
+        Cleanup.checkSizesAfterTests(ws)
+        if !ok { exit(1) }
     }
 
     /// Tests never run against a build older than the files on disk: the app
@@ -119,7 +123,7 @@ enum TestEngine {
         if noBuild { throw SimlessError(staleBuildMessage(count: changed.count, shown: shown)) }
         Log.step("\(changed.count) file(s) changed since the last build (\(shown.joined(separator: ", "))\(changed.count > 3 ? ", ..." : "")): building again before testing")
         do {
-            try cmdUp(Args([]), onlyUnitTests: !ui)
+            try cmdUp(Args([]), forTests: true, onlyUnitTests: !ui)
         } catch {
             throw SimlessError("the tests can't run against the files on disk: building them failed, and the last build is older than your edits.\n\(error)")
         }
@@ -142,7 +146,7 @@ enum TestEngine {
             .write(to: URL(fileURLWithPath: "\(ws.work)/\(file)"))
     }
 
-    private static func runParts(_ given: Args, ws: Workspace, planned: ([String]) -> Void) throws {
+    private static func runParts(_ given: Args, ws: Workspace, planned: ([String]) -> Void) throws -> Bool {
         var args = given
         // Ids from a file (or stdin with "-"), one per line, as the results JSON writes them.
         if let from = args.values["--from"] {
@@ -184,7 +188,7 @@ enum TestEngine {
         if runsUI {
             ok = try UITestEngine.runDevices(args, ws: ws, filters: uiPart) && ok
         }
-        if !ok { exit(1) }
+        return ok
     }
 
     static func runUnit(_ args: Args, ws: Workspace) throws -> Bool {

@@ -483,8 +483,9 @@ func cmdStart(_ args: Args) throws {
 }
 
 /// Fork: `onlyUnitTests` is a build that no screen is shown from yet: it leaves out the previews and the render host,
-/// which the first command that needs them makes from this build (`RenderHost`).
-func cmdUp(_ args: Args, onlyUnitTests: Bool = false) throws {
+/// which the first command that needs them makes from this build (`RenderHost`). `forTests` puts off measuring the disk
+/// until the tests are done (`Cleanup.checkSizesAfterTests`).
+func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false) throws {
     let ws = try Workspace.load()
     // Who serves renders in this build, as of its start (recorded once it succeeds).
     let kit = ws.findKit()
@@ -495,7 +496,7 @@ func cmdUp(_ args: Args, onlyUnitTests: Bool = false) throws {
     // Before anything is written: a refused `up` keeps the snapshot of the
     // build the host runs, so the next `reload` still sees every edit.
     try ws.checkFixtureSources(kitInApp: kitInApp)
-    Cleanup.capCompileCache(ws)
+    if forTests { Cleanup.testBuild.mutate { $0 = exists(ws.derivedData) ? .again : .first } } else { Cleanup.capCompileCache(ws) }
     let t = now()
     let buildStart = Date().timeIntervalSinceReferenceDate
     // Mark the build cache as ours before creating anything in it, so another
@@ -579,7 +580,7 @@ func cmdUp(_ args: Args, onlyUnitTests: Bool = false) throws {
     print("live reload: \(Agent.liveStatus(probeSlot: live).map { "off (\($0)); reloads use warm mode" } ?? "on")\(Native.isNative(live) ? " (native: unsigned, no agent needed)" : "")")
     if let note = skillNote() { print(note) }
     testsReady.wait()
-    try Cleanup.enforceDiskLimit(keeping: ws)
+    if !forTests { try Cleanup.enforceDiskLimit(keeping: ws) }
     // The host runs and renders what was built; --strict fails the command
     // when a preview isn't among it, so a pipeline sees the one that broke.
     if args.flags.contains("--strict") {
