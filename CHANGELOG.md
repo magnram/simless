@@ -17,6 +17,10 @@
 - **A sheet stays in front after a picture.** UIKit could put the app's screen back over its own sheet when a picture was taken, so the next picture and the next tap missed the sheet.
 - **`simless film`** films what a step sets off, at 60 frames for each second of the animation however long a picture takes: numbered frames, a contact sheet, a film, and a text that says when each element starts and stops moving and its largest step between two frames, so an animation that is missing shows. SwiftUI's animations, UIKit's, sheets, pushes and tab changes play as on an iPhone.
 - **`simless test --allow-local-port <port>`** lets a run's unit test hosts reach one TCP port on this Mac, for tests against a local server. It is off by default, and never for renders or UI tests. `tests.needsLocalPort` in `.simless.json` marks the tests that run only with it.
+- **A run of only unit tests makes no render host and compiles no previews.** The first command that shows a screen makes them from that build. The host of an earlier build is stopped, and never shown for the new one.
+- **Build settings are kept between builds** until the project file, a scheme, an xcconfig file or one it includes, `Package.resolved`, a package manifest, `XCODE_XCCONFIG_FILE`, an environment variable they use, or Xcode changes. When simless can't tell, it reads them again.
+- **A test run doesn't wait for the size of simless's caches.** A process of its own measures them after the run, at most once an hour, and always after the first build in a worktree. `simless up` measures them every time, as before. No cleanup removes a worktree's builds while a command builds there.
+- **A new worktree's first build copies the Swift packages** of the newest finished build of the same repository with the same `Package.resolved`, as an APFS clone, instead of fetching and unpacking them. If that fails, Xcode fetches them as before.
 
 ## 0.8.0 (2026-12-13)
 

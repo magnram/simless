@@ -446,8 +446,17 @@ enum Previews {
 
     /// The files previews and `root` come from: those with a `#Preview`, a
     /// `PreviewProvider` or `@main`.
-    private static func input(_ ws: Workspace) -> PatchScope.Input {
+    /// Fork: `asBuilt` takes the sources the last build was made from, also when they have been edited since.
+    static func input(_ ws: Workspace, asBuilt: Bool = false) -> PatchScope.Input {
         var input = PatchScope.input(ws: ws, edited: [])
+        if asBuilt {
+            let modules = Packages.modules(ws: ws), skip: Set<String> = ["\(ws.root)/\(ws.config.kitFile)", input.fixturesPath]
+            input.sources = [:]
+            for (file, text) in ws.snapshotTexts() where !skip.contains(file) {
+                input.sources[file] = text
+                input.moduleOf[file] = Packages.module(of: file, in: modules)?.name ?? input.appModule
+            }
+        }
         input.sources = input.sources.filter { $0.value.contains("#Preview") || $0.value.contains("PreviewProvider") || $0.value.contains("@main") }
         return input
     }
@@ -459,17 +468,19 @@ enum Previews {
     /// from this dylib, so it is built for it even with no preview, or with
     /// `"previews": false` (the fixtures file alone).
     @discardableResult
-    static func build(ws: Workspace, slot: SlotRecord, settings: Workspace.Settings) throws -> Manifest {
+    static func build(ws: Workspace, slot: SlotRecord, settings: Workspace.Settings, asBuilt: Bool = false) throws -> Manifest {
         let t = now()
         let d = dir(ws)
         try? FileManager.default.removeItem(atPath: d)
         try mkdirp(d)
-        var input = input(ws)
+        var input = input(ws, asBuilt: asBuilt)
         if ws.config.previews == false { input.sources = [:] }
+        let fixtures = "\(ws.root)/\(ws.config.fixturesFile)"
+        let fixturesText = asBuilt ? ws.snapshotText(of: fixtures) : nil
         let m = try compileLeavingOut(input, alwaysBuild: !slot.kitInBuild) { gen, prelude in
-            try Patch.compile(ws: ws, slot: slot, settings: settings, files: gen.texts.keys.sorted(), texts: gen.texts,
-                              name: "SimlessPreviews", dir: d, prelude: prelude, entry: "        simlessRegisterPreviews(r)",
-                              forNewBuild: true)
+            try Patch.compile(ws: ws, slot: slot, settings: settings, files: gen.texts.keys.sorted(),
+                              texts: fixturesText.map { gen.texts.merging([fixtures: $0]) { a, _ in a } } ?? gen.texts, name: "SimlessPreviews", dir: d, prelude: prelude, entry: "        simlessRegisterPreviews(r)",
+                              forNewBuild: true, asBuilt: asBuilt)
         }
         try save(ws, m)
         if let failure = m.failure { throw SimlessError(failure) }

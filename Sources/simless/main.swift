@@ -455,9 +455,15 @@ func currentSlot(_ ws: Workspace) throws -> SlotRecord {
     return slot
 }
 
+/// Fork: the slot with the app of the last build in it, put there now when that build was for unit tests only.
+func preparedSlot(_ ws: Workspace) throws -> SlotRecord {
+    let slot = try currentSlot(ws)
+    return RenderHost.isPending(slot) ? try RenderHost.finish(ws) : slot
+}
+
 /// The slot with a running host, launching it if it is installed but stopped.
 func runningSlot(_ ws: Workspace) throws -> SlotRecord {
-    let slot = try currentSlot(ws)
+    let slot = try preparedSlot(ws)
     try RuntimeHost.requireCurrentRuntime(slot)
     // Fork: one that runs already must be isolated too (an older simless may have started it).
     if let stats = slot.stats(), !Protection.holds(Protection.pid(in: stats), of: slot) {
@@ -476,7 +482,10 @@ func cmdStart(_ args: Args) throws {
     print(String(decoding: data, as: UTF8.self))
 }
 
-func cmdUp(_ args: Args) throws {
+/// Fork: `onlyUnitTests` is a build that no screen is shown from yet: it leaves out the previews and the render host,
+/// which the first command that needs them makes from this build (`RenderHost`). `forTests` puts off measuring the disk
+/// until the tests are done (`Cleanup.checkSizesAfterTests`).
+func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false) throws {
     let ws = try Workspace.load()
     // Who serves renders in this build, as of its start (recorded once it succeeds).
     let kit = ws.findKit()
@@ -487,19 +496,15 @@ func cmdUp(_ args: Args) throws {
     // Before anything is written: a refused `up` keeps the snapshot of the
     // build the host runs, so the next `reload` still sees every edit.
     try ws.checkFixtureSources(kitInApp: kitInApp)
-    Cleanup.capCompileCache(ws)
+    if forTests { Cleanup.testBuild.mutate { $0 = exists(ws.derivedData) ? .again : .first } } else { Cleanup.capCompileCache(ws) }
     let t = now()
     let buildStart = Date().timeIntervalSinceReferenceDate
     // Mark the build cache as ours before creating anything in it, so another
     // agent's garbage collection never mistakes it for an orphan.
     try mkdirp(ws.work)
     try ws.root.write(toFile: "\(ws.work)/worktree.txt", atomically: true, encoding: .utf8)
-    let previousSnapshot = try? Data(contentsOf: URL(fileURLWithPath: ws.snapshotPath))
-    let sourcesID = try ws.snapshotSources()
-    // What this build is built from, as of its start (recorded once it succeeds).
-    let inputs = BuildState.current(ws, previous: BuildState.load(ws) ?? [:])
+    let (previousSnapshot, sourcesID, inputs) = try BuildState.begin(ws)
     Log.step("sources read in \(secs(t))")
-    try? FileManager.default.removeItem(atPath: BuildState.path(ws))
     // Local packages' tests: the scheme's build-for-testing usually builds them
     // with the app. Sources as of now, for marking those bundles current.
     let packages = Packages.testTargets(ws: ws)
@@ -516,7 +521,6 @@ func cmdUp(_ args: Args) throws {
     ws.pruneSnapshotCopies()
     // Previews compile against this build: the last build's must not load meanwhile.
     try? FileManager.default.removeItem(atPath: Previews.dir(ws))
-    BuildState.save(ws, inputs)
     // Package tests the app build made are current; the rest build now, in the
     // app's build folder, while the host starts.
     if !args.flags.contains("--no-tests") {
@@ -538,6 +542,8 @@ func cmdUp(_ args: Args) throws {
     // The fresh build contains every edit; earlier patches must not be re-applied.
     slot.builtAt = buildStart
     slot.build = sourcesID
+    // Before the record names the new build: the host of the last one must not answer for it.
+    if onlyUnitTests { try RenderHost.postpone(slot) }
     try slot.recordBuild(withKit: kitInApp, kitPath: kit)
     slot.sources = sourcesID
     slot.patch = 0
@@ -545,6 +551,8 @@ func cmdUp(_ args: Args) throws {
     slot.covered = nil
     slot.stale = nil
     try GlobalState.update(slot)
+    // Last: with this record, the build and the slot's record count as current.
+    BuildState.save(ws, inputs)
     // The test hosts get ready while the render host installs and starts.
     let testsReady = DispatchGroup()
     if !args.flags.contains("--no-tests") {
@@ -554,36 +562,9 @@ func cmdUp(_ args: Args) throws {
         }
     }
     defer { testsReady.wait() }
-    // Fixtures from #Preview blocks and the App, compiled while the slot gets ready.
-    let previewsBuilt = DispatchGroup()
-    var previewsError: Error?
-    var notLoaded: String?
-    // Without the kit, every fixture is in this dylib.
-    if ws.config.previews != false || !kitInApp {
-        DispatchQueue.global().async(group: previewsBuilt) {
-            do { try Previews.build(ws: ws, slot: slot, settings: settings) } catch { previewsError = error }
-        }
-    }
-    let embedded = ws.config.embeddedBundles ?? true
-    try Slots.prepare(slot, ws: ws, settings: settings, embedded: embedded)
-    do {
-        try Slots.install(slot, ws: ws)
-    } catch where embedded {
-        // An extension or watch app the slot can't sign for shouldn't block renders.
-        Log.info("note: installing with app extensions and the watch app failed; retrying without them (\(error))")
-        try Slots.prepare(slot, ws: ws, settings: settings, embedded: false)
-        try Slots.install(slot, ws: ws)
-    }
-    let live = try Slots.launch(slot, idleMinutes: ws.idleMinutes)
-    previewsBuilt.wait()
-    // Without the kit, the host's fixtures are all in the previews dylib.
-    if !kitInApp, let previewsError { throw SimlessError("the fixtures weren't built: \(previewsError)") }
-    if let previewsError { Log.info("note: fixtures from #Preview blocks weren't built: \(previewsError)") }
-    else { notLoaded = Previews.load(live) }
-    let stats = live.stats() ?? [:]
-    if !kitInApp, stats["patch"] as? Int ?? 0 == 0 {
-        throw SimlessError("the host started, but its fixtures weren't loaded into it: \(notLoaded ?? "the host answered no load"); log: \(live.dir)/host.log")
-    }
+    if onlyUnitTests { return Log.step("no render host for a unit test run: the next command that shows a screen makes it from this build") }
+    let started = try RenderHost.start(slot, ws: ws, settings: settings)
+    let live = started.slot, stats = started.stats, previewsError = started.previewsError, notLoaded = started.notLoaded
     let fixtures = stats["fixtures"] as? [String] ?? []
     if live.kitInBuild, let kit = stats["kit"] as? Int ?? (stats.isEmpty ? nil : 1), kit < requiredKit {
         Log.info("note: \(ws.config.kitFile) is from an older simless; run `simless init` to update it (keeps .simless.json and your fixtures). Until then, features that need the newer kit are off (see the changelog).")
@@ -595,7 +576,7 @@ func cmdUp(_ args: Args) throws {
     print("live reload: \(Agent.liveStatus(probeSlot: live).map { "off (\($0)); reloads use warm mode" } ?? "on")\(Native.isNative(live) ? " (native: unsigned, no agent needed)" : "")")
     if let note = skillNote() { print(note) }
     testsReady.wait()
-    try Cleanup.enforceDiskLimit(keeping: ws)
+    if !forTests { try Cleanup.enforceDiskLimit(keeping: ws) }
     // The host runs and renders what was built; --strict fails the command
     // when a preview isn't among it, so a pipeline sees the one that broke.
     if args.flags.contains("--strict") {
@@ -739,6 +720,8 @@ func fullBuildReason(ws: Workspace, slot: SlotRecord, files: [String],
     let kitInApp = kits.contains(where: exists) || files.contains { !kits.contains($0) && Workspace.isKitSource($0) }
     if kitInApp != slot.kitInBuild { return kitInApp ? "SimlessKit added" : "SimlessKit deleted" }
     if files.contains(where: kits.contains) { return "SimlessKit changed" }
+    // Fork: the previews and the runtime of a host that is still to be made will be the current ones.
+    if RenderHost.isPending(slot) { return nil }
     if !slot.kitInBuild, !(Previews.manifest(ws)?.dylib.map(exists) ?? false) { return "the fixtures weren't built" }
     if !slot.kitInBuild, RuntimeHost.injectedBuild(slot) != currentRuntime() { return "SimlessRuntime changed" }
     return nil
@@ -748,7 +731,9 @@ func cmdReload(_ args: Args) throws {
     let ws = try Workspace.load()
     if args.flags.contains("--dry-run") { return try reloadDryRun(ws, args) }
     // Fork: before the host starts, not after: its runtime isolates it, and an older one may do that worse.
-    if (try? RuntimeHost.requireCurrentRuntime(currentSlot(ws))) == nil {
+    // A slot whose host is still to be made gets the current one.
+    let pending = (try? currentSlot(ws)).map(RenderHost.isPending) ?? false
+    if !pending, (try? RuntimeHost.requireCurrentRuntime(currentSlot(ws))) == nil {
         Log.step("SimlessRuntime changed; full rebuild")
         try cmdUp(args)
     }
@@ -1036,7 +1021,7 @@ if args.flags.contains("--help") || args.flags.contains("-h") {
 do {
     // Fork: before anything runs, so another command that is asked to open the network block does nothing at all.
     _ = try LocalPort.requested(command: command, arguments: Array(raw.dropFirst()))
-    if !["help", "-h", "--help", "init", "skill", "version", "--version"].contains(command) { try Cleanup.collectGarbage() }
+    if !["help", "-h", "--help", "init", "skill", "version", "--version", Cleanup.sizeCheckCommand].contains(command) { try Cleanup.collectGarbage() }
     // Fork: refuses at once, instead of after a build. With --json the refusal comes as JSON, from the start itself.
     if ["up", "render", "start", "reload", "act", "frames", "test", "calibrate"].contains(command) {
         if args.flags.contains("--json") { try? LaunchGuard.begin() } else { try LaunchGuard.begin() }
@@ -1057,10 +1042,12 @@ do {
     case "down": try cmdDown(args)
     case "agent": try cmdAgent(args)
     case "clean": try Cleanup.clean(all: args.flags.contains("--all"))
+    case Cleanup.sizeCheckCommand:
+        try Cleanup.checkSizes(try Workspace.load(at: args.positional.first ?? ""), afterFirstBuild: args.flags.contains("--first"))
     case "calibrate":
         let ws = try Workspace.load()
         guard ws.findKit() != nil else { throw SimlessError(Calibrate.calibrateNeedsKit) }
-        try Calibrate.run(ws: ws, slot: try currentSlot(ws),
+        try Calibrate.run(ws: ws, slot: try preparedSlot(ws),
                           options: .init(only: args.positional.first, imagesDir: args.values["--png"],
                                          dark: args.flags.contains("--dark"),
                                          runtime: args.values["--runtime"] ?? ws.config.calibrate?.runtime,

@@ -117,11 +117,14 @@ enum Cleanup {
         /// Removes these slots and their worktrees' builds, but no slot in use (and nothing of its worktree).
         func remove(_ slots: [SlotRecord], _ why: (SlotRecord) -> String) throws {
             for (worktree, group) in Dictionary(grouping: slots, by: \.worktree) where !group.contains(where: { isLive($0.slotID, worktree: worktree) }) {
+                let work = Paths.workDir(forWorktree: worktree)
+                guard let lock = holdBuilds(work) else { continue }
+                defer { lock.unlock() }
                 var removed: [String] = []
                 for slot in group where try removeUnused(slot, { Log.step("cleaning up \(slot.slotID): \(why(slot))") }) { removed.append(slot.slotID) }
                 state.slots.removeAll { removed.contains($0.slotID) }
                 if !removed.isEmpty { try state.save() }
-                if removed.count == group.count { try? FileManager.default.removeItem(atPath: Paths.workDir(forWorktree: worktree)) }
+                if removed.count == group.count { try? FileManager.default.removeItem(atPath: work) }
             }
         }
         try remove(state.slots.filter { goneForGood($0.worktree) }) { "worktree \($0.worktree) no longer exists" }
@@ -145,11 +148,32 @@ enum Cleanup {
             let owner = try? String(contentsOfFile: "\(work)/\(dir)/worktree.txt", encoding: .utf8)
             // Unmarked and recent: possibly being created right now.
             let recent = Date().timeIntervalSinceReferenceDate - mtime("\(work)/\(dir)") < 1800
-            if owner.map({ goneForGood($0) }) ?? !recent {
-                try? FileManager.default.removeItem(atPath: "\(work)/\(dir)")
-            }
+            if owner.map({ goneForGood($0) }) ?? !recent { removeBuilds("\(work)/\(dir)") }
         }
         return state
+    }
+
+    /// Fork: the lock of a worktree's build folder (`Workspace.withBuildFolder`), from the name of its folder in `work`.
+    static func buildLock(_ workDir: String) -> FileLock? {
+        let hash = (workDir as NSString).lastPathComponent.prefix { $0 != "-" }
+        return FileLock(path: "\(Paths.locks)/build-\(hash).lock")
+    }
+
+    /// Fork: that lock, or nil when a command builds there or copies from the builds. Whoever removes a worktree's slots
+    /// and builds takes it before the first slot goes: builds left without their slots would pass for current. It is
+    /// never waited for, since the one who holds it may wait for the "state" lock.
+    static func holdBuilds(_ workDir: String) -> FileLock? {
+        guard let lock = buildLock(workDir), lock.tryExclusive() else { return nil }
+        return lock
+    }
+
+    /// Fork: removes the builds of a worktree without slots, unless they're in use. Whether they're gone.
+    @discardableResult
+    static func removeBuilds(_ workDir: String) -> Bool {
+        guard let lock = holdBuilds(workDir) else { return false }
+        defer { lock.unlock() }
+        try? FileManager.default.removeItem(atPath: workDir)
+        return !exists(workDir)
     }
 
     /// Keeps the newest patches of this worktree (the newest one is re-applied on relaunch).
@@ -223,25 +247,28 @@ enum Cleanup {
     static func enforceDiskLimit(keeping current: Workspace) throws {
         let limit = diskLimitGB(current)
         var total = sizeGB(Paths.cache)
-        guard total > limit else { return }
-        try withLock("state") {
-            var state = try GlobalState.load()
-            let work = "\(Paths.cache)/work"
-            let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: work)) ?? []).map { "\(work)/\($0)" }
-                // Not one in use: another session may be testing there right now.
-                .filter { $0 != current.work && Date().timeIntervalSinceReferenceDate - lastUsed($0) > 3600 }
-                .sorted { lastUsed($0) < lastUsed($1) }
-            for dir in dirs where total > limit {
-                let owner = (try? String(contentsOfFile: "\(dir)/worktree.txt", encoding: .utf8)) ?? dir
-                let slots = state.slots.filter { Paths.workDir(forWorktree: $0.worktree) == dir }
+        guard total > limit else { return checked(totalCheckedMarker) }
+        let work = "\(Paths.cache)/work"
+        let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: work)) ?? []).map { "\(work)/\($0)" }
+            .filter { $0 != current.work && isOld($0) }
+            .sorted { lastUsed($0) < lastUsed($1) }
+        for dir in dirs where total > limit {
+            func slots(_ state: GlobalState) -> [SlotRecord] { state.slots.filter { Paths.workDir(forWorktree: $0.worktree) == dir } }
+            // Fork: measured before the lock, which every simless command waits for.
+            let freed = sizeGB(dir) + slots(try GlobalState.load()).reduce(0) { $0 + sizeGB("\(Paths.slots)/\($1.slotID)") }
+            try withLock("state") {
+                var state = try GlobalState.load()
+                let slots = slots(state)
                 // Fork: a test longer than an hour leaves the folder's time old, so look at what runs too.
-                if slots.contains(where: { isLive($0.slotID, worktree: $0.worktree) }) { continue }
-                let freed = sizeGB(dir) + slots.reduce(0) { $0 + sizeGB("\(Paths.slots)/\($1.slotID)") }
+                guard isOld(dir), !slots.contains(where: { isLive($0.slotID, worktree: $0.worktree) }), let lock = holdBuilds(dir) else { return }
+                defer { lock.unlock() }
+                let owner = (try? String(contentsOfFile: "\(dir)/worktree.txt", encoding: .utf8)) ?? dir
                 let removed = Set(try slots.filter { try removeUnused($0) }.map(\.slotID))
                 state.slots.removeAll { removed.contains($0.slotID) }
                 try state.save()
-                guard removed.count == slots.count else { continue }
+                guard removed.count == slots.count else { return }
                 try? FileManager.default.removeItem(atPath: dir)
+                guard !exists(dir) else { return }
                 total -= freed
                 Log.step(String(format: "disk: simless was over %.0f GB, freed %.1f GB of builds for %@ (used least recently)", limit, freed, owner))
             }
@@ -252,7 +279,63 @@ enum Cleanup {
                 Log.step(String(format: "disk: simless was over %.0f GB, cleared the shared compilation cache (%.1f GB)", limit, freed))
             }
         }
+        // Also when it's still over: what is left was used in the last hour, or is in use.
+        checked(totalCheckedMarker)
     }
+
+    // MARK: - After tests
+
+    /// Fork: measuring what simless keeps reads every file of it, most of a minute for 30 GB on a busy Mac. `simless up`
+    /// does it every time. A test run that built leaves it to a process of its own, which no command waits for, at most
+    /// once an hour, except that the first build in a worktree, which adds gigabytes, is always followed by a look at
+    /// the total.
+    static let sizeCheckInterval: TimeInterval = 3600
+    static var totalCheckedMarker: String { "\(Paths.cache)/size-checked" }
+    static func cacheCheckedMarker(_ ws: Workspace) -> String { "\(ws.work)/cache-size-checked" }
+
+    /// Whether it's time to measure again. A time in the future counts as none.
+    static func isCheckDue(_ marker: String) -> Bool {
+        guard exists(marker) else { return true }
+        return !(0..<sizeCheckInterval).contains(Date().timeIntervalSinceReferenceDate - mtime(marker))
+    }
+
+    static func checked(_ marker: String) { FileManager.default.createFile(atPath: marker, contents: nil) }
+
+    /// What a test run built in this command: nothing, a build, or the worktree's first.
+    enum TestBuild { case none, again, first }
+    static let testBuild = Locked(TestBuild.none)
+
+    /// The command that process runs, with the worktree's root and, after its first build, `--first`.
+    static let sizeCheckCommand = "check-sizes"
+
+    /// Starts the checks a test run put off, when one is due.
+    static func checkSizesAfterTests(_ ws: Workspace, built: TestBuild = testBuild.value, start: ([String]) throws -> Void = startSizeCheck) {
+        guard built != .none, built == .first || isCheckDue(cacheCheckedMarker(ws)) || isCheckDue(totalCheckedMarker) else { return }
+        // The run has its result, so a failure here is only a note.
+        do { try start([sizeCheckCommand, ws.root] + (built == .first ? ["--first"] : [])) } catch {
+            Log.info("note: simless didn't measure its caches: \(error)")
+        }
+    }
+
+    static var sizeCheckLog: String { "\(Paths.cache)/size-check.log" }
+
+    private static func startSizeCheck(_ args: [String]) throws {
+        guard let simless = Bundle.main.executableURL?.path else { throw SimlessError("simless's own file wasn't found") }
+        try? FileManager.default.removeItem(atPath: sizeCheckLog)
+        _ = try Native.spawn(simless, args: args, env: ProcessInfo.processInfo.environment, log: sizeCheckLog)
+    }
+
+    /// What that process does. One at a time: the next one finds that nothing is due any more, unless it is for a first build.
+    static func checkSizes(_ ws: Workspace, afterFirstBuild: Bool, cap: (Workspace) -> Void = capCompileCache,
+                           limit: (Workspace) throws -> Void = { try enforceDiskLimit(keeping: $0) }) throws {
+        try withLock("size-check") {
+            if isCheckDue(cacheCheckedMarker(ws)) { cap(ws) }
+            if afterFirstBuild || isCheckDue(totalCheckedMarker) { try limit(ws) }
+        }
+    }
+
+    /// Not used in the last hour: a session may be testing with one that was.
+    private static func isOld(_ workDir: String) -> Bool { Date().timeIntervalSinceReferenceDate - lastUsed(workDir) > 3600 }
 
     private static func lastUsed(_ workDir: String) -> Double {
         exists("\(workDir)/last-used") ? mtime("\(workDir)/last-used") : mtime(workDir)
@@ -275,11 +358,13 @@ enum Cleanup {
             let size = String(format: "%.1f GB", kb / 1_048_576)
             if shared {
                 if removeSharedCache(why: "it is \(size)") { Log.step("shared compile cache is \(size); cleared it") }
-            } else {
+            } else if let lock = buildLock(ws.work), lock.tryExclusive() {
                 Log.step("compile cache is \(size); clearing it")
                 trashAndRemove(path)
+                lock.unlock()
             }
         }
+        if exists(ws.work) { checked(cacheCheckedMarker(ws)) }
     }
 
     /// Generated build-variant files next to the user's project.
@@ -321,16 +406,21 @@ enum Cleanup {
             }
             print("removed all simless hosts, slots and caches (\(Paths.cache))")
         } else {
-            let ws = try Workspace.load()
-            let settings = try? ws.settings()
-            // The render slot and its test and UI-test siblings.
-            for slot in try GlobalState.load().slots where settings.map({ $0.bundleID == slot.bundleBase }) ?? false && slot.worktree == ws.root {
-                guard try removeUnused(slot) else { throw SimlessError("another simless command uses \(slot.slotID); wait for it, then run this again") }
-                try GlobalState.release(slot)
-            }
-            try? FileManager.default.removeItem(atPath: ws.work)
-            removeGenerated(ws: ws)
+            try clean(try Workspace.load())
             print("removed this worktree's host, slot and build cache")
         }
+    }
+
+    static func clean(_ ws: Workspace) throws {
+        guard let lock = holdBuilds(ws.work) else { throw SimlessError("another simless command builds here or copies this build's packages; wait for it, then run this again") }
+        defer { lock.unlock() }
+        let settings = try? ws.settings()
+        // The render slot and its test and UI-test siblings.
+        for slot in try GlobalState.load().slots where settings.map({ $0.bundleID == slot.bundleBase }) ?? false && slot.worktree == ws.root {
+            guard try removeUnused(slot) else { throw SimlessError("another simless command uses \(slot.slotID); wait for it, then run this again") }
+            try GlobalState.release(slot)
+        }
+        try? FileManager.default.removeItem(atPath: ws.work)
+        removeGenerated(ws: ws)
     }
 }

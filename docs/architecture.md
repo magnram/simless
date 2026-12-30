@@ -204,6 +204,7 @@ Tests are spread over several hosts (`--jobs`) by their last durations. Each hos
 - **Fallback:** if a patch can't compile (stored properties, signatures, or a real error) or can't be scoped, reload falls back to a full build. Errors are mapped back to the user's `file:line`.
 - **Which files count as edited:** content hashes against a snapshot taken when the build started. Git checkouts that only touch mtimes don't count.
 - **After a failed build:** the host still runs the last build that worked, so a failed `up` puts back that build's snapshot (with the copies of its files) and leaves its previews' list, and only a build that works replaces them. A reload after a fixed compile error therefore diffs against the code the host runs. A fixture the reload is asked for but can't trace is stale, never covered. Each build records an id of its sources and each patch the id of the sources it compiled, and `--json` and `simless render` say when the host is behind the sources on disk.
+- **After a build for unit tests only:** `simless test` without UI tests stops the render host and marks its slot as pending, and nothing starts from the slot any more, so no screen of an earlier build is shown. The first `start`, `render`, `act`, `frames`, `film` or `reload` after it prepares the slot and compiles the previews from the sources as built (the snapshot's copies). If a later build failed, there is nothing whole to prepare from, and the command says to run `simless up`.
 - **Relaunches:** the newest patch is re-applied whenever the host relaunches.
 
 ## Calibration
@@ -232,7 +233,7 @@ Hosts and the agent are already long-lived processes, so the CLI coordinates wit
   - `build-<k>`: a few concurrent full builds,
   - `build-<worktree>`: one xcodebuild at a time in a worktree's build folder.
 - **Garbage collection** runs on every command and removes hosts, slots, LaunchServices registrations and build caches of worktrees that no longer exist.
-- **Size limits:** only the newest 3 patches are kept per worktree, the shared Xcode compilation cache is cleared above 8 GB, and everything simless keeps stays under 25 GB (`SIMLESS_DISK_LIMIT_GB`). Over that, `simless up` removes the builds and slots of the least recently used worktrees, never one used in the last hour, then the shared compilation cache.
+- **Size limits:** only the newest 3 patches are kept per worktree, the shared Xcode compilation cache is cleared above 8 GB, and everything simless keeps stays under 25 GB (`SIMLESS_DISK_LIMIT_GB`). Over that, `simless up`, or the process `simless test` leaves behind to measure it, removes the builds and slots of the least recently used worktrees, never one used in the last hour, then the shared compilation cache.
 - **Unused worktrees** (no simless command for two weeks) lose their hosts, slots and builds, and crash reports of simless hosts go after a day.
 - **`simless clean [--all]`** removes everything simless created.
 

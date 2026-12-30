@@ -349,12 +349,15 @@ struct Workspace {
     /// simless: ad hoc in the native mode, with the team wildcard profile in dfi).
     func build(kitInApp: Bool) throws {
         let project = try buildProject()
+        // Before the build: an edit while it runs gives another key next time.
+        let settingsKey = settingsKey()
         let exclusion = Self.fixturesExclusion(kitInApp: kitInApp, fixturesFile: config.fixturesFile)
         try mkdirp(work)
         // Lets garbage collection find build caches whose worktree is gone.
         try root.write(toFile: "\(work)/worktree.txt", atomically: true, encoding: .utf8)
         let tokens = config.buildConcurrency ?? max(1, ProcessInfo.processInfo.activeProcessorCount / 5)
         try withBuildFolder { try withBuildToken(count: tokens) {
+            let copied = SharedPackages.clone(into: self)
             let t = now()
             Log.step("building \(config.scheme) for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
             func run(_ action: String) throws -> Shell.Result {
@@ -368,6 +371,11 @@ struct Workspace {
                 }
             }
             var r = try run("build-for-testing")
+            if r.code != 0, copied, SharedPackages.isPackageFailure(r.out) {
+                Log.step("the build failed on the copied Swift packages; fetching them and building again")
+                Cleanup.trashAndRemove(SharedPackages.folder(work))
+                r = try run("build-for-testing")
+            }
             // A scheme without tests (a generated project's, say) has no test action
             // to build for: build the app alone.
             if r.code != 0, r.out.contains("is not currently configured for the test action") { r = try run("build") }
@@ -376,8 +384,11 @@ struct Workspace {
             }
             Log.step("built in \(secs(t))")
         } }
+        if hasSettings(for: settingsKey) { return Log.step("build settings kept: nothing they depend on has changed") }
         let settingsStart = now()
+        forgetSettingsKey()
         try captureSettings(project: project)
+        recordSettings(for: settingsKey)
         Log.step("build settings read in \(secs(settingsStart))")
     }
 
@@ -520,6 +531,10 @@ struct Workspace {
     func snapshotSources() throws -> String {
         var hashes: [String: String] = [:]
         for f in swiftSources() { hashes[f] = Self.digest(f) }
+        let id = sourcesID(hashes)
+        // The fixtures file too, if it lies outside the source folders: `Patch.fixturesFile` asks for it.
+        let fixtures = "\(root)/\(config.fixturesFile)"
+        hashes[fixtures] = Self.digest(fixtures)
         try mkdirp(work)
         try JSONEncoder().encode(hashes).write(to: URL(fileURLWithPath: snapshotPath))
         // A copy of each file as built (APFS clones, by content), so hot reload
@@ -527,7 +542,7 @@ struct Workspace {
         let dir = "\(work)/snapshot"
         try mkdirp(dir)
         for (f, h) in hashes where !exists("\(dir)/\(h).swift") { try? FileManager.default.copyItem(atPath: f, toPath: "\(dir)/\(h).swift") }
-        return sourcesID(hashes)
+        return id
     }
 
     /// After a failed build: the record (and so the copies) of the build the host still runs.
@@ -566,6 +581,11 @@ struct Workspace {
     func snapshotText(of path: String) -> String? {
         guard let h = snapshot()[path] else { return nil }
         return try? String(contentsOfFile: "\(work)/snapshot/\(h).swift", encoding: .utf8)
+    }
+
+    /// Fork: every source file's text as of the last full build.
+    func snapshotTexts() -> [String: String] {
+        snapshot().compactMapValues { try? String(contentsOfFile: "\(work)/snapshot/\($0).swift", encoding: .utf8) }
     }
 
     /// Swift files whose contents differ from the last full build. Content, not

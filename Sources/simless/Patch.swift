@@ -107,9 +107,10 @@ enum Patch {
     /// build with the kit always has one (the kit calls `simlessFixtures`). A
     /// build without it may have none: its fixtures then are the `#Preview`
     /// blocks and the App's root view.
-    static func fixturesFile(ws: Workspace, kitInBuild: Bool) -> String? {
+    /// Fork: `asBuilt` asks whether the last build's sources had it, also when it came or went since.
+    static func fixturesFile(ws: Workspace, kitInBuild: Bool, asBuilt: Bool = false) -> String? {
         let path = "\(ws.root)/\(ws.config.fixturesFile)"
-        return kitInBuild || exists(path) ? path : nil
+        return kitInBuild || (asBuilt ? ws.snapshot()[path] != nil : exists(path)) ? path : nil
     }
 
     /// The entry file: `prelude` at the top level, then the entry point that
@@ -143,7 +144,8 @@ enum Patch {
     /// module. Otherwise against the module of the runtime the slot injects.
     static func compile(ws: Workspace, slot: SlotRecord, settings: Workspace.Settings, files: [String],
                         texts: [String: String] = [:], name: String = "SimlessPatch", dir: String? = nil,
-                        prelude: String = "", entry entryCode: String = registerPreviews, forNewBuild: Bool = false) throws -> String {
+                        prelude: String = "", entry entryCode: String = registerPreviews, forNewBuild: Bool = false,
+                        asBuilt: Bool = false) throws -> String {
         let dir = dir ?? "\(ws.work)/patches"
         try mkdirp(dir)
         let module = "\(name)\(slot.n)x\(slot.patch + 1)x\(Int(Date().timeIntervalSince1970) % 100000)"
@@ -176,7 +178,7 @@ enum Patch {
 
         // The installed build's mode: the dylib binds to the registry it has.
         let kitInBuild = slot.kitInBuild
-        let fixturesFile = fixturesFile(ws: ws, kitInBuild: kitInBuild)
+        let fixturesFile = fixturesFile(ws: ws, kitInBuild: kitInBuild, asBuilt: asBuilt)
         let imports = sourceHeader(modules: modulesInvolved, kitInBuild: kitInBuild)
         var sources: [String] = []
         var originals: [String: String] = [:]   // patch copy -> edited file, for error messages

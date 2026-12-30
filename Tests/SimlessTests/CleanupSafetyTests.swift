@@ -48,6 +48,23 @@ final class CleanupSafetyTests: MadeUpCacheTestCase {
     }
 
     /// An older simless takes no lock, but its test run leaves a marker.
+    /// Another worktree may be copying from the build, and a build without its slot would pass for current.
+    func testASlotStaysWithABuildInUse() throws {
+        let gone = try makeSlot(1)
+        try saveState([gone])
+        try markGone(gone)
+        let work = Paths.workDir(forWorktree: gone.worktree)
+        let lock = try XCTUnwrap(Cleanup.holdBuilds(work))
+        try collect()
+        XCTAssertTrue(exists(gone.dir))
+        XCTAssertTrue(exists(work))
+        XCTAssertEqual(try GlobalState.load().slots.map(\.slotID), [gone.slotID])
+        lock.unlock()
+        try collect()
+        XCTAssertFalse(exists(gone.dir))
+        XCTAssertFalse(exists(work))
+    }
+
     func testASlotOfARunningTestStays() throws {
         let gone = try makeSlot(1)
         try saveState([gone])
