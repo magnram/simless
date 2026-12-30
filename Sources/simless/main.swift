@@ -484,8 +484,9 @@ func cmdStart(_ args: Args) throws {
 
 /// Fork: `onlyUnitTests` is a build that no screen is shown from yet: it leaves out the previews and the render host,
 /// which the first command that needs them makes from this build (`RenderHost`). `forTests` puts off measuring the disk
-/// until the tests are done (`Cleanup.checkSizesAfterTests`).
-func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, testHosts: Int? = nil) throws {
+/// until the tests are done (`Cleanup.checkSizesAfterTests`). `testTargets`: the only test targets to build, or nil for all.
+func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, testHosts: Int? = nil,
+           testTargets: Set<String>? = nil) throws {
     let ws = try Workspace.load()
     // Who serves renders in this build, as of its start (recorded once it succeeds).
     let kit = ws.findKit()
@@ -503,7 +504,7 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, te
     // agent's garbage collection never mistakes it for an orphan.
     try mkdirp(ws.work)
     try ws.root.write(toFile: "\(ws.work)/worktree.txt", atomically: true, encoding: .utf8)
-    let (previousSnapshot, sourcesID, inputs) = try BuildState.begin(ws)
+    let (previousSnapshot, sourcesID, inputs, builtBefore) = try BuildState.begin(ws)
     Log.step("sources read in \(secs(t))")
     // Local packages' tests: the scheme's build-for-testing usually builds them
     // with the app. Sources as of now, for marking those bundles current.
@@ -512,7 +513,7 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, te
     let packageBuild = DispatchGroup()
     defer { packageBuild.wait() }
     DispatchQueue.global().async(group: packageBuild) { RuntimeBuild.prebuild() }
-    do { try ws.build(kitInApp: kitInApp) } catch {
+    do { try ws.build(kitInApp: kitInApp, testTargets: testTargets) } catch {
         // The host still runs the last build that worked: the next `simless
         // reload` compares with its sources and knows its previews.
         ws.restoreSnapshot(previousSnapshot)
@@ -523,7 +524,8 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, te
     try? FileManager.default.removeItem(atPath: Previews.dir(ws))
     // Package tests the app build made are current; the rest build now, in the
     // app's build folder, while the host starts.
-    if !args.flags.contains("--no-tests") {
+    // A build of a few test targets left the package tests out: the run builds the ones it needs.
+    if !args.flags.contains("--no-tests"), testTargets == nil {
         for p in packages {
             let built = Packages.markBuilt(p, newest: packageSources[p.package] ?? 0, ws: ws)
             let missing = p.targets.filter { !built.contains($0) }
@@ -552,6 +554,7 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, te
     slot.stale = nil
     try GlobalState.update(slot)
     // Last: with this record, the build and the slot's record count as current.
+    try TestTargets.afterBuild(of: testTargets, before: builtBefore, ws: ws, app: settings.wrapperName).save(ws)
     BuildState.save(ws, inputs)
     // The test hosts get ready while the render host installs and starts.
     let testsReady = DispatchGroup()

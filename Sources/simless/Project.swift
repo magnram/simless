@@ -11,6 +11,7 @@ struct Config: Codable {
     var scheme: String
     var appTarget: String
     var testTarget: String        // an app-hosted unit-test bundle ("" for none; the dfi mode installs slots through it)
+    var testTargets: [String]?    // every app-hosted unit-test target: a test run then builds only those it needs (default: the whole scheme)
     var kitDir: String            // where SimlessKit.swift + SimlessFixtures.swift live
     var sourceDirs: [String]      // scanned for edited files on `simless reload`
     var device: String = "iphone" // default canvas: iphone | ipad
@@ -67,6 +68,9 @@ struct Config: Codable {
         var runtime: String?          // iOS version of the simulator, e.g. "26.5" (default: newest installed)
         var device: String?           // simulator device type (default "iPhone 17 Pro")
     }
+
+    /// The app's unit-test targets, which a run without a selection covers.
+    var unitTestTargets: [String] { [testTarget] + (testTargets ?? []).filter { $0 != testTarget } }
 
     var kitFile: String { "\(kitDir)/SimlessKit.swift" }
     var fixturesFile: String { "\(kitDir)/SimlessFixtures.swift" }
@@ -347,7 +351,8 @@ struct Workspace {
 
     /// Full build of the app + unit-test bundle, unsigned (slots are signed by
     /// simless: ad hoc in the native mode, with the team wildcard profile in dfi).
-    func build(kitInApp: Bool) throws {
+    /// `testTargets`: the only test targets to build, or nil for the whole scheme.
+    func build(kitInApp: Bool, testTargets: Set<String>? = nil) throws {
         let project = try buildProject()
         // Before the build: an edit while it runs gives another key next time.
         let settingsKey = settingsKey()
@@ -359,14 +364,15 @@ struct Workspace {
         try withBuildFolder { try withBuildToken(count: tokens) {
             let copied = SharedPackages.clone(into: self)
             let t = now()
-            Log.step("building \(config.scheme) for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
+            Log.step("building \(config.scheme)\(testTargets.map { " with only \($0.sorted().joined(separator: ", "))" } ?? "") for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
+            let only = (testTargets ?? []).sorted().map { "-only-testing:\($0)" }
             func run(_ action: String) throws -> Shell.Result {
                 try buildWithCompilationCache { settings in
                     // SIMLESS_BUILD_TIMING=1 adds where the build's time went, by kind of task, at the end of its log.
                     let timing = ProcessInfo.processInfo.environment["SIMLESS_BUILD_TIMING"] == "1" ? ["-showBuildTimingSummary"] : []
                     return try Shell.run(["xcodebuild", action,
                                  "-project", project, "-scheme", config.scheme, "-configuration", Self.configuration,
-                                 "-destination", destination, "-derivedDataPath", derivedData] + timing + settings + exclusion,
+                                 "-destination", destination, "-derivedDataPath", derivedData] + only + timing + settings + exclusion,
                                 cwd: root, logPath: buildLog)
                 }
             }

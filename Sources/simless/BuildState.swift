@@ -22,13 +22,17 @@ enum BuildState {
     /// Starts a build: its sources replace the last build's snapshot, whose record goes. In one step under the build
     /// folder's lock, so `RenderHost.finish` never shows the last build with the previews of these sources.
     /// The inputs are as of now; they are recorded once the build succeeds.
-    static func begin(_ ws: Workspace) throws -> (previousSnapshot: Data?, sourcesID: String, inputs: [String: Entry]) {
+    /// `testTargets`: the test targets built from these same inputs already (`TestTargets`).
+    static func begin(_ ws: Workspace) throws -> (previousSnapshot: Data?, sourcesID: String, inputs: [String: Entry], testTargets: TestTargets) {
         try ws.withBuildFolder {
             let previousSnapshot = try? Data(contentsOf: URL(fileURLWithPath: ws.snapshotPath))
             let sourcesID = try ws.snapshotSources()
-            let inputs = current(ws, previous: load(ws) ?? [:])
+            let last = load(ws)
+            let inputs = current(ws, previous: last ?? [:])
+            let same = last.map { changed(from: $0, to: inputs).isEmpty } ?? false
+            let testTargets = same ? TestTargets.load(ws) : .only([])
             try? FileManager.default.removeItem(atPath: path(ws))
-            return (previousSnapshot, sourcesID, inputs)
+            return (previousSnapshot, sourcesID, inputs, testTargets)
         }
     }
 

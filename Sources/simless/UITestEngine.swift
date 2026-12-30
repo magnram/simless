@@ -99,6 +99,7 @@ enum UITestEngine {
 
     /// The UI test bundles in the scheme's .xctestrun.
     static func builtTargetNames(_ ws: Workspace) -> Set<String> {
+        if case .only(let built) = TestTargets.load(ws) { return built.intersection(uiTestTargets(ws)) }
         guard let file = ws.appXCTestRun(ui: true) else { return [] }
         return Set(Workspace.testTargets(inXCTestRun: file)
             .filter { $0["IsUITestBundle"] as? Bool == true }.compactMap { $0["BlueprintName"] as? String })

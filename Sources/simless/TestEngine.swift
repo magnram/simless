@@ -125,9 +125,16 @@ enum TestEngine {
     /// those build from current sources every run. A package resource edit
     /// does: the tests find the app's copy of the resource bundle first.) If
     /// that build fails, nothing runs.
-    static func ensureCurrentBuild(_ ws: Workspace, unitPart: [String]?, ui: Bool, noBuild: Bool = false, hosts: () -> Int) throws {
+    static func ensureCurrentBuild(_ ws: Workspace, unitPart: [String]?, uiPart: [String]?, noBuild: Bool = false, hosts: () -> Int) throws {
+        let ui = uiPart != nil
         let changed = BuildState.changed(ws)
-        if changed.isEmpty { return }
+        let needed = try TestTargets.needed(unit: unitPart, ui: uiPart, ws: ws)
+        if changed.isEmpty {
+            guard let missing = TestTargets.load(ws).missing(needed) else { return }
+            if noBuild { throw SimlessError("the last build left out \(missing) and --no-build was given: nothing ran. Run `simless up` first") }
+            Log.step("the last build left out \(missing): building again before testing")
+            return try cmdUp(Args([]), forTests: true, onlyUnitTests: !ui, testHosts: hosts(), testTargets: needed)
+        }
         let packageDirs = ws.packages.map { URL(fileURLWithPath: "\(ws.root)/\($0)").standardizedFileURL.path + "/" }
         let packageOnly = BuildState.onlyPackageCode(changed, packageDirs: packageDirs)
         let packageTargets = Set(Packages.testTargets(ws: ws).flatMap(\.targets))
@@ -139,7 +146,7 @@ enum TestEngine {
         if noBuild { throw SimlessError(staleBuildMessage(count: changed.count, shown: shown)) }
         Log.step("\(changed.count) file(s) changed since the last build (\(shown.joined(separator: ", "))\(changed.count > 3 ? ", ..." : "")): building again before testing")
         do {
-            try cmdUp(Args([]), forTests: true, onlyUnitTests: !ui, testHosts: hosts())
+            try cmdUp(Args([]), forTests: true, onlyUnitTests: !ui, testHosts: hosts(), testTargets: needed?.isEmpty == true ? nil : needed)
         } catch {
             throw SimlessError("the tests can't run against the files on disk: building them failed, and the last build is older than your edits.\n\(error)")
         }
@@ -196,7 +203,7 @@ enum TestEngine {
         for f in files { writeFailure(ws: ws, file: f, reason: "running") }
         var unitArgs = args
         unitArgs.positional = unitPart
-        try ensureCurrentBuild(ws, unitPart: runsUnit ? unitPart : nil, ui: runsUI, noBuild: given.flags.contains("--no-build"),
+        try ensureCurrentBuild(ws, unitPart: runsUnit ? unitPart : nil, uiPart: runsUI ? uiPart : nil, noBuild: given.flags.contains("--no-build"),
                                hosts: { runsUnit ? hostsNeeded(unitArgs, ws: ws) : 0 })
         var ok = true
         if runsUnit {
@@ -215,8 +222,14 @@ enum TestEngine {
         let splittable = shardableClasses(targets, ws: ws, whole: filters.allSatisfy { !$0.contains("/") })
         let wantedHosts = args.values["--hosts"].flatMap(Int.init)
             ?? defaultHosts(targetCount: targets.count, config: config, share: share, classes: splittable.values.map(\.count).max() ?? 0)
-        let groups = partition(targets, into: max(1, min(wantedHosts, targets.count)), weights: lastTargetSeconds(ws))
-        let shards = shard(groups, hosts: wantedHosts, classes: splittable, weights: lastTargetSeconds(ws), classWeights: lastClassSeconds(ws))
+        let weights = lastTargetSeconds(ws)
+        let classWeights = lastClassSeconds(ws)
+        let small = smallTargets(targets, hosts: wantedHosts, weights: Dictionary(classWeights.map { (targetName($0.key), $0.value) }, uniquingKeysWith: +))
+        let large = targets.filter { t in !small.contains { $0.name == t.name } }
+        let groups = partition(large, into: max(1, min(wantedHosts, large.count)), weights: weights)
+        var shards = shard(groups, hosts: wantedHosts, classes: splittable, weights: weights, classWeights: classWeights)
+        // A host that runs named classes only can't take another target.
+        if let i = shards.firstIndex(where: { $0.classes == nil }) { shards[i].targets += small }
         let why = args.values["--hosts"] != nil ? "--hosts" : config?.hosts != nil ? "tests.hosts"
             : shards.count > groups.count ? "a target split by class" : targets.count < 4 ? "fewer than 4 targets"
             : share < 1 ? "sharing the Mac" : "\(ProcessInfo.processInfo.processorCount) cores"
@@ -232,9 +245,9 @@ enum TestEngine {
         return max(1, plan(targets, args: args, filters: filters, ws: ws, share: Budget.share(ws)).shards.count)
     }
 
-    /// What a unit test run selects: the ids given, the app's test target without any, and [] for `all`.
+    /// What a unit test run selects: the ids given, the app's test targets without any, and [] for `all`.
     static func unitFilters(_ positional: [String], config: Config) -> [String] {
-        positional == ["all"] ? [] : positional.isEmpty ? [config.testTarget] : positional
+        positional == ["all"] ? [] : positional.isEmpty ? config.unitTestTargets : positional
     }
 
     static func runUnit(_ args: Args, ws: Workspace) throws -> Bool {
@@ -557,6 +570,13 @@ enum TestEngine {
         return buckets
     }
 
+    /// Targets that took under a twentieth of a host's even share last time. A host each would leave fewer for the large ones.
+    static func smallTargets(_ targets: [Target], hosts: Int, weights: [String: Double]) -> [Target] {
+        let total = targets.reduce(0) { $0 + (weights[$1.name] ?? 0) }
+        guard hosts > 1, total > 0 else { return [] }
+        return targets.filter { t in weights[t.name].map { $0 < total / Double(hosts) / 20 } ?? false }
+    }
+
     /// Targets spread over `count` groups, the longest first onto the lightest group.
     static func partition(_ targets: [Target], into count: Int, weights: [String: Double]) -> [[Target]] {
         guard count > 1 else { return [targets] }
@@ -587,6 +607,8 @@ enum TestEngine {
     /// The app's hosted unit-test targets, from the build's .xctestrun (UI test
     /// bundles excluded).
     static func appTestTargets(_ ws: Workspace) throws -> [String] {
+        // The .xctestrun lists only the last build's targets, not those an earlier build made from the same files.
+        if case .only(let built) = TestTargets.load(ws) { return built.subtracting(UITestEngine.uiTestTargets(ws)).sorted() }
         // A scheme without tests builds no .xctestrun: the app has no test targets.
         if ws.appXCTestRun == nil, ws.config.testTarget.isEmpty, exists(ws.settingsPath) { return [] }
         guard let file = ws.appXCTestRun, exists(file) else {

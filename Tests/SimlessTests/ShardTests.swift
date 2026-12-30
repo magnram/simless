@@ -28,6 +28,18 @@ final class ShardTests: XCTestCase {
         XCTAssertEqual(shards.filter { $0.targets[0].name == "AppTests" }.count, 2)
     }
 
+    func testATinyTargetGetsNoHostOfItsOwn() {
+        let small = { (seconds: [String: Double], hosts: Int) in
+            TestEngine.smallTargets([self.app, self.kit], hosts: hosts, weights: seconds).map(\.name)
+        }
+        XCTAssertEqual(small(["AppTests": 67, "KitTests": 0.8], 4), ["KitTests"])
+        XCTAssertEqual(small(["AppTests": 67, "KitTests": 1.5], 4), [])
+        // Without a time for it, or with one host, nothing is set aside.
+        XCTAssertEqual(small(["AppTests": 67], 4), [])
+        XCTAssertEqual(small([:], 4), [])
+        XCTAssertEqual(small(["AppTests": 67, "KitTests": 0.8], 1), [])
+    }
+
     func testFewClassesAreNotSplit() {
         let shards = TestEngine.shard([[app]], hosts: 4, classes: ["AppTests": ["AppTests/A", "AppTests/B", "AppTests/C"]], weights: [:])
         XCTAssertEqual(shards.count, 1)
