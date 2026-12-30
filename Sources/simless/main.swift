@@ -485,7 +485,7 @@ func cmdStart(_ args: Args) throws {
 /// Fork: `onlyUnitTests` is a build that no screen is shown from yet: it leaves out the previews and the render host,
 /// which the first command that needs them makes from this build (`RenderHost`). `forTests` puts off measuring the disk
 /// until the tests are done (`Cleanup.checkSizesAfterTests`).
-func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false) throws {
+func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false, testHosts: Int? = nil) throws {
     let ws = try Workspace.load()
     // Who serves renders in this build, as of its start (recorded once it succeeds).
     let kit = ws.findKit()
@@ -558,7 +558,7 @@ func cmdUp(_ args: Args, forTests: Bool = false, onlyUnitTests: Bool = false) th
     if !args.flags.contains("--no-tests") {
         DispatchQueue.global().async(group: testsReady) {
             packageBuild.wait()
-            do { try TestEngine.prewarm(ws) } catch { Log.info("note: preparing test hosts failed (\(error)); `simless test` will retry") }
+            do { try TestEngine.prewarm(ws, hosts: testHosts) } catch { Log.info("note: preparing test hosts failed (\(error)); `simless test` will retry") }
         }
     }
     defer { testsReady.wait() }
