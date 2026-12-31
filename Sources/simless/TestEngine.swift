@@ -55,8 +55,14 @@ enum TestEngine {
 
     /// After `simless up`: the package test bundles signed and the test hosts'
     /// slots installed, so the first `simless test all` only runs tests.
-    static func prewarm(_ ws: Workspace) throws {
+    /// A test run that builds gives the number of `hosts` it will use, and signs the bundles it runs itself.
+    static func prewarm(_ ws: Workspace, hosts wanted: Int? = nil) throws {
         let t = now()
+        if let wanted {
+            if wanted == 0 { return }
+            _ = try hostSlots(1...wanted, ws: ws)
+            return Log.step("test hosts ready in \(secs(t)) (\(wanted) slot(s))")
+        }
         let settings = try ws.settings()
         var count = 0
         for p in Packages.testTargets(ws: ws) where !p.targets.isEmpty {
@@ -67,13 +73,23 @@ enum TestEngine {
         }
         let appTargets = (try? appTestTargets(ws)) ?? []
         let hosts = defaultHosts(targetCount: count + appTargets.count, config: ws.config.tests)
+        _ = try hostSlots(1...hosts, ws: ws)
+        Log.step("test hosts ready in \(secs(t)) (\(hosts) slot(s))")
+    }
+
+    /// The slots of test hosts `numbers` (from 1), prepared side by side when they aren't from the current build.
+    private static func hostSlots(_ numbers: ClosedRange<Int>, ws: Workspace) throws -> [SlotRecord] {
+        let slots = Locked<[Int: SlotRecord]>([:])
         let errors = Locked<[Error]>([])
-        DispatchQueue.concurrentPerform(iterations: hosts) { i in
-            do { _ = try RuntimeHost.slot(kind: i == 0 ? "test" : "test\(i + 1)", ws: ws) }
-            catch { errors.mutate { $0.append(error) } }
+        DispatchQueue.concurrentPerform(iterations: numbers.count) { i in
+            let n = numbers.lowerBound + i
+            do {
+                let slot = try RuntimeHost.slot(kind: n == 1 ? "test" : "test\(n)", ws: ws)
+                slots.mutate { $0[n] = slot }
+            } catch { errors.mutate { $0.append(error) } }
         }
         if let e = errors.value.first { throw e }
-        Log.step("test hosts ready in \(secs(t)) (\(hosts) slot(s))")
+        return numbers.compactMap { slots.value[$0] }
     }
 
     /// `simless test`: unit tests, UI tests, or both when a selection names
@@ -109,7 +125,7 @@ enum TestEngine {
     /// those build from current sources every run. A package resource edit
     /// does: the tests find the app's copy of the resource bundle first.) If
     /// that build fails, nothing runs.
-    static func ensureCurrentBuild(_ ws: Workspace, unitPart: [String]?, ui: Bool, noBuild: Bool = false) throws {
+    static func ensureCurrentBuild(_ ws: Workspace, unitPart: [String]?, ui: Bool, noBuild: Bool = false, hosts: () -> Int) throws {
         let changed = BuildState.changed(ws)
         if changed.isEmpty { return }
         let packageDirs = ws.packages.map { URL(fileURLWithPath: "\(ws.root)/\($0)").standardizedFileURL.path + "/" }
@@ -123,7 +139,7 @@ enum TestEngine {
         if noBuild { throw SimlessError(staleBuildMessage(count: changed.count, shown: shown)) }
         Log.step("\(changed.count) file(s) changed since the last build (\(shown.joined(separator: ", "))\(changed.count > 3 ? ", ..." : "")): building again before testing")
         do {
-            try cmdUp(Args([]), forTests: true, onlyUnitTests: !ui)
+            try cmdUp(Args([]), forTests: true, onlyUnitTests: !ui, testHosts: hosts())
         } catch {
             throw SimlessError("the tests can't run against the files on disk: building them failed, and the last build is older than your edits.\n\(error)")
         }
@@ -178,17 +194,47 @@ enum TestEngine {
         let files = (runsUnit ? [unitResults] : []) + (runsUI ? [uiResults] : [])
         planned(files)
         for f in files { writeFailure(ws: ws, file: f, reason: "running") }
-        try ensureCurrentBuild(ws, unitPart: runsUnit ? unitPart : nil, ui: runsUI, noBuild: given.flags.contains("--no-build"))
+        var unitArgs = args
+        unitArgs.positional = unitPart
+        try ensureCurrentBuild(ws, unitPart: runsUnit ? unitPart : nil, ui: runsUI, noBuild: given.flags.contains("--no-build"),
+                               hosts: { runsUnit ? hostsNeeded(unitArgs, ws: ws) : 0 })
         var ok = true
         if runsUnit {
-            var unitArgs = args
-            unitArgs.positional = unitPart
             ok = try runUnit(unitArgs, ws: ws) && ok
         }
         if runsUI {
             ok = try UITestEngine.runDevices(args, ws: ws, filters: uiPart) && ok
         }
         return ok
+    }
+
+    /// How a run's targets are spread over its hosts, and why there are that many.
+    private static func plan(_ targets: [Target], args: Args, filters: [String], ws: Workspace, share: Double) -> (shards: [Shard], why: String) {
+        let config = ws.config.tests
+        // A big target can be most of a run: its classes are split over hosts too.
+        let splittable = shardableClasses(targets, ws: ws, whole: filters.allSatisfy { !$0.contains("/") })
+        let wantedHosts = args.values["--hosts"].flatMap(Int.init)
+            ?? defaultHosts(targetCount: targets.count, config: config, share: share, classes: splittable.values.map(\.count).max() ?? 0)
+        let groups = partition(targets, into: max(1, min(wantedHosts, targets.count)), weights: lastTargetSeconds(ws))
+        let shards = shard(groups, hosts: wantedHosts, classes: splittable, weights: lastTargetSeconds(ws), classWeights: lastClassSeconds(ws))
+        let why = args.values["--hosts"] != nil ? "--hosts" : config?.hosts != nil ? "tests.hosts"
+            : shards.count > groups.count ? "a target split by class" : targets.count < 4 ? "fewer than 4 targets"
+            : share < 1 ? "sharing the Mac" : "\(ProcessInfo.processInfo.processorCount) cores"
+        return (shards, why)
+    }
+
+    /// The hosts a unit test run will use, before the build that it waits for.
+    static func hostsNeeded(_ args: Args, ws: Workspace) -> Int {
+        let filters = unitFilters(args.positional, config: ws.config)
+        let names = filters.isEmpty ? expectedTargets(ws, packageTargets: Packages.testTargets(ws: ws).flatMap(\.targets))
+            : Array(Set(filters.map(targetName))).sorted()
+        let targets = names.map { Target(name: $0, module: moduleName($0), bundle: "") }
+        return max(1, plan(targets, args: args, filters: filters, ws: ws, share: Budget.share(ws)).shards.count)
+    }
+
+    /// What a unit test run selects: the ids given, the app's test target without any, and [] for `all`.
+    static func unitFilters(_ positional: [String], config: Config) -> [String] {
+        positional == ["all"] ? [] : positional.isEmpty ? [config.testTarget] : positional
     }
 
     static func runUnit(_ args: Args, ws: Workspace) throws -> Bool {
@@ -207,7 +253,7 @@ enum TestEngine {
         // Schemes can list package test targets too; those come from the package build.
         let appTargets = try appTestTargets(ws).filter { !packageTargets.contains($0) }
         let all = args.positional == ["all"]
-        let filters = all ? [] : args.positional.isEmpty ? [ws.config.testTarget] : args.positional
+        let filters = unitFilters(args.positional, config: ws.config)
         let known = Set(appTargets + packageTargets)
         if known.isEmpty {
             throw SimlessError("\(ws.config.scheme) has no unit-test targets (and no local package has tests), so there's nothing to run")
@@ -248,18 +294,9 @@ enum TestEngine {
         let share = Budget.share(ws)
         let cores = max(2, Int(Double(ProcessInfo.processInfo.processorCount) * share))
         if share < 1 { Log.step("sharing the Mac with \(Int((1 / share).rounded()) - 1) other test run(s): using \(cores) of \(ProcessInfo.processInfo.processorCount) cores") }
-        // A big target can be most of a run: its classes are split over hosts too.
-        let splittable = shardableClasses(targets, ws: ws, whole: all || filters.allSatisfy { !$0.contains("/") })
-        let wantedHosts = args.values["--hosts"].flatMap(Int.init)
-            ?? defaultHosts(targetCount: targets.count, config: config, share: share, classes: splittable.values.map(\.count).max() ?? 0)
-        let groups = partition(targets, into: max(1, min(wantedHosts, targets.count)), weights: lastTargetSeconds(ws))
-        let shards = shard(groups, hosts: wantedHosts, classes: splittable, weights: lastTargetSeconds(ws), classWeights: lastClassSeconds(ws))
-        var slots = [firstSlot]
-        for i in 1..<max(1, shards.count) { slots.append(try RuntimeHost.slot(kind: "test\(i + 1)", ws: ws)) }
+        let (shards, why) = plan(targets, args: args, filters: filters, ws: ws, share: share)
+        let slots = [firstSlot] + (shards.count > 1 ? try hostSlots(2...shards.count, ws: ws) : [])
         // The plan and why, every time: a run on fewer hosts than usual should say so.
-        let why = args.values["--hosts"] != nil ? "--hosts" : config?.hosts != nil ? "tests.hosts"
-            : shards.count > groups.count ? "a target split by class" : targets.count < 4 ? "fewer than 4 targets"
-            : share < 1 ? "sharing the Mac" : "\(ProcessInfo.processInfo.processorCount) cores"
         Log.step("running on \(shards.count) host(s) (\(why)): " + shards.map { s in
             s.targets.map(\.name).joined(separator: ", ") + (s.classes.map { " (\($0.count) classes)" } ?? (s.skip.isEmpty ? "" : " (the rest)"))
         }.joined(separator: " | "))
