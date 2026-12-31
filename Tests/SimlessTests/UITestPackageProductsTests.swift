@@ -235,20 +235,21 @@ final class UITestPackageProductsTests: XCTestCase {
 
     func testTheBundleIsBuiltAgainWhenAPackageOrItsMacOSChanges() {
         let digest = { (path: String) -> String? in path == "/src/A.swift" ? "a1" : "s1" }
-        func key(_ newest: Double = 100, products: [String] = ["TestSupport"], macOS: String = "15.0",
+        func key(_ newest: Double = 100, products: [String] = ["TestSupport"], macOS: String = "15.0", swiftVersion: String = "5",
                  digest: @escaping (String) -> String? = digest, simless: Double = 1) -> String {
             UITestEngine.bundleKey(files: ["/src/A.swift", "/shim/X.swift"], digest: digest, packages: [("/repo/Core", newest, products)],
-                                   macOS: macOS, simless: simless)
+                                   macOS: macOS, swiftVersion: swiftVersion, simless: simless)
         }
         let base = key()
         XCTAssertEqual(base, key())
         XCTAssertNotEqual(base, key(101))
         XCTAssertNotEqual(base, key(products: ["TestSupport", "Ledger"]))
         XCTAssertNotEqual(base, key(macOS: "14.0"))
+        XCTAssertNotEqual(base, key(swiftVersion: "6"))
         XCTAssertNotEqual(base, key(digest: { $0 == "/src/A.swift" ? "a2" : "s1" }))
         XCTAssertNotEqual(base, key(simless: 2))
         XCTAssertNotEqual(base, UITestEngine.bundleKey(files: ["/src/A.swift", "/shim/X.swift"], digest: digest, packages: [],
-                                                       macOS: "15.0", simless: 1))
+                                                       macOS: "15.0", swiftVersion: "5", simless: 1))
     }
 
     /// Builds a package for the Mac whose two products both use a Swift target
