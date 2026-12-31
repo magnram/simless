@@ -98,6 +98,19 @@ final class KeptSettingsTests: MadeUpCacheTestCase {
         XCTAssertNil(key())
     }
 
+    func testEachTargetHasItsOwnSwiftVersion() throws {
+        let shown: [[String: Any]] = [["target": "App", "buildSettings": ["SWIFT_VERSION": "6.0"]],
+                                      ["target": "AppUITests", "buildSettings": ["SWIFT_VERSION": "5.0"]],
+                                      ["target": "Old", "buildSettings": ["PRODUCT_NAME": "Old"]]]
+        XCTAssertEqual(Workspace.swiftVersions(shown), ["App": "6", "AppUITests": "5", "Old": "5"])
+        var settings = Workspace.Settings(moduleName: "App", deploymentTarget: "17.0", swiftVersion: "6", upcomingFeatures: [],
+                                          conditions: [], bundleID: "a", team: "", wrapperName: "App.app")
+        XCTAssertEqual(settings.swiftVersion(of: "AppUITests"), "6")
+        settings.swiftVersions = Workspace.swiftVersions(shown)
+        XCTAssertEqual(settings.swiftVersion(of: "AppUITests"), "5")
+        XCTAssertEqual(settings.swiftVersion(of: "NotInTheScheme"), "6")
+    }
+
     func testOnlyTheSettingsWrittenWithTheKeyAreUsed() throws {
         let settings = { (id: String) in
             try JSONEncoder().encode(Workspace.Settings(moduleName: "App", deploymentTarget: "17.0", swiftVersion: "5", upcomingFeatures: [],

@@ -27,7 +27,7 @@ extension Workspace {
     func settingsKey(environment: [String: String] = ProcessInfo.processInfo.environment,
                      xcode: String = RuntimeBuild.toolVersions.xcode, developerDir: String = RuntimeBuild.developerDir) -> String? {
         guard !xcode.isEmpty else { return nil }
-        var parts = ["1", version, xcode, RuntimeBuild.toolsKey(developerDir: developerDir, toolchains: environment["TOOLCHAINS"]),
+        var parts = ["2", version, xcode, RuntimeBuild.toolsKey(developerDir: developerDir, toolchains: environment["TOOLCHAINS"]),
                      root, config.project, config.scheme, config.appTarget, config.team ?? "", Self.configuration, destination]
         var texts: [String] = []
         /// Adds the file, and the ones an xcconfig includes. False when one can't be read or found.

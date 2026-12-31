@@ -347,12 +347,12 @@ enum UITestEngine {
 
     /// What the bundle's build depends on: each file with its content, each
     /// linked package with the time of its newest file and its products, the
-    /// macOS it is built for, and this simless.
+    /// macOS and the Swift version it is built for, and this simless.
     static func bundleKey(files: [String], digest: (String) -> String?, packages: [(dir: String, newest: Double, products: [String])],
-                          macOS: String, simless: Double) -> String {
+                          macOS: String, swiftVersion: String, simless: Double) -> String {
         shortHash((files.sorted().map { "\($0) \(digest($0) ?? "")" }
                    + packages.map { "\($0.dir) \($0.newest) \($0.products.joined(separator: ","))" }
-                   + ["macOS \(macOS)", "\(simless)"]).joined(separator: "\n"))
+                   + ["macOS \(macOS)", "Swift \(swiftVersion)", "\(simless)"]).joined(separator: "\n"))
     }
 
     /// The swiftc command that builds the bundle's executable.
@@ -384,12 +384,13 @@ enum UITestEngine {
                                         localPackages: ws.packages.map { "\(ws.root)/\($0)" }, manifest: manifest)
         let packages = productsByPackage(linked)
         let macOS = macOSVersion(packages: linked.map(\.manifest.macOS))
+        let swiftVersion = try ws.settings().swiftVersion(of: target.name)
         // Built from exactly these files with exactly this content (a deleted
         // file or one put back to an older version counts too), by this simless,
         // and from the linked packages as of their newest file.
         let key = bundleKey(files: target.sources + shim, digest: Workspace.digest,
                             packages: packages.map { ($0.dir, Packages.newestSource($0.dir), $0.products) },
-                            macOS: macOS, simless: mtime(Bundle.main.executablePath ?? ""))
+                            macOS: macOS, swiftVersion: swiftVersion, simless: mtime(Bundle.main.executablePath ?? ""))
         let keyFile = "\(bundle)/Contents/simless-sources"
         if exists(exe), (try? String(contentsOfFile: keyFile, encoding: .utf8)) == key { return bundle }
         try? FileManager.default.removeItem(atPath: keyFile)
@@ -397,7 +398,6 @@ enum UITestEngine {
         let p = "\(RuntimeBuild.developerDir)/Platforms/MacOSX.platform/Developer"
         let sdk = try Shell.check(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
         try mkdirp("\(bundle)/Contents/MacOS")
-        let settings = try ws.settings()
         let log = "\(dir)/build-\(target.name).log"
         // Sources with platform conditions are compiled from a rewritten copy that
         // keeps the original's file name and line numbers.
@@ -424,7 +424,7 @@ enum UITestEngine {
                 throw SimlessError("\(target.name): \(error)")
             }
         }
-        let r = try Shell.run(bundleCommand(module: TestEngine.moduleName(target.name), macOS: macOS, sdk: sdk, swiftVersion: settings.swiftVersion,
+        let r = try Shell.run(bundleCommand(module: TestEngine.moduleName(target.name), macOS: macOS, sdk: sdk, swiftVersion: swiftVersion,
                                             platform: p, output: exe, packages: built, sources: sources + shim), cwd: ws.root, logPath: log)
         guard r.code == 0 else {
             throw SimlessError("building \(target.name) for simless failed (log: \(log)):\n" + Patch.compilerErrors(r.out))

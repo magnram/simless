@@ -405,6 +405,23 @@ struct Workspace {
         var team: String
         var wrapperName: String
         var deviceFamily: String? = nil   // TARGETED_DEVICE_FAMILY: "1" is iPhone only
+        var swiftVersions: [String: String]? = nil   // by target, the test targets among them
+
+        /// The language mode of `target`, or the app's when Xcode gave no settings for it.
+        func swiftVersion(of target: String) -> String { swiftVersions?[target] ?? swiftVersion }
+    }
+
+    /// SWIFT_VERSION "6.0" is language mode 6.
+    static func languageMode(_ version: String?) -> String {
+        (version ?? "5").split(separator: ".").first.map(String.init) ?? "5"
+    }
+
+    /// The language mode of each target in the answer of `xcodebuild -showBuildSettings -json`.
+    static func swiftVersions(_ shown: [[String: Any]]) -> [String: String] {
+        Dictionary(shown.compactMap { entry in
+            guard let target = entry["target"] as? String, let settings = entry["buildSettings"] as? [String: String] else { return nil }
+            return (target, languageMode(settings["SWIFT_VERSION"]))
+        }, uniquingKeysWith: { first, _ in first })
     }
 
     /// The idiom phone canvases render with: `--idiom`, then `"idiom"`, else the phone's unless the app is for iPad only.
@@ -420,11 +437,15 @@ struct Workspace {
         // never touches the default DerivedData). Some schemes resolve no
         // destination this way ("Found no destinations"); then query the target
         // directly, which can't take -derivedDataPath, and clean up after it.
+        // Only with the action does Xcode show the test targets too, and a scheme without tests may refuse it.
+        let scheme = ["-scheme", config.scheme, "-destination", destination, "-derivedDataPath", derivedData]
         let attempts: [[String]] = [
-            ["-scheme", config.scheme, "-destination", destination, "-derivedDataPath", derivedData],
+            scheme + ["build-for-testing"],
+            scheme,
             ["-target", config.appTarget, "-sdk", "iphoneos"],
         ]
         var bs: [String: String]?
+        var swiftVersions: [String: String] = [:]
         var lastError = ""
         for extra in attempts where bs == nil {
             let r = try withDefaultDerivedDataGuard(projectNames: [projectBase, "\(projectBase).simless"]) {
@@ -437,6 +458,7 @@ struct Workspace {
                 continue
             }
             bs = arr.first { $0["target"] as? String == config.appTarget }?["buildSettings"] as? [String: String]
+            swiftVersions = Self.swiftVersions(arr)
             if bs == nil { lastError = "no build settings for target \(config.appTarget)" }
         }
         guard let bs else { throw SimlessError("could not read build settings for \(config.appTarget): \(lastError)") }
@@ -452,7 +474,7 @@ struct Workspace {
         let s = Settings(
             moduleName: bs["PRODUCT_MODULE_NAME"] ?? config.appTarget,
             deploymentTarget: bs["IPHONEOS_DEPLOYMENT_TARGET"] ?? "17.0",
-            swiftVersion: (bs["SWIFT_VERSION"] ?? "5").split(separator: ".").first.map(String.init) ?? "5",
+            swiftVersion: Self.languageMode(bs["SWIFT_VERSION"]),
             defaultIsolation: bs["SWIFT_DEFAULT_ACTOR_ISOLATION"],
             upcomingFeatures: Array(Set(features)).sorted(),
             // As the build has them: patches must see the same `#if`s.
@@ -463,7 +485,8 @@ struct Workspace {
             team: native ? explicitTeam(fromBuildSettings: bs["DEVELOPMENT_TEAM"] ?? "") ?? ""
                 : try teamForSigning(fromBuildSettings: bs["DEVELOPMENT_TEAM"] ?? ""),
             wrapperName: bs["WRAPPER_NAME"] ?? "\(config.appTarget).app",
-            deviceFamily: bs["TARGETED_DEVICE_FAMILY"])
+            deviceFamily: bs["TARGETED_DEVICE_FAMILY"],
+            swiftVersions: swiftVersions)
         guard !s.bundleID.isEmpty else {
             throw SimlessError("\(config.appTarget) needs a PRODUCT_BUNDLE_IDENTIFIER")
         }
