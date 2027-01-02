@@ -106,6 +106,20 @@ final class IsolationProfileTests: XCTestCase {
         XCTAssertTrue(try canRead("\(dir)/other/file", readable))
     }
 
+    /// Only the chosen Xcode, and only when it is in the home folder: elsewhere a host can read it already.
+    func testAHostReadsAnXcodeInTheHome() throws {
+        let contents = "\(dir)/other/Xcode.app/Contents"
+        try mkdirp("\(contents)/Developer")
+        try "framework".write(toFile: "\(contents)/Developer/XCTest", atomically: true, encoding: .utf8)
+        XCTAssertEqual(Native.xcode(developerDir: "\(contents)/Developer"), [contents])
+        XCTAssertEqual(Native.xcode(developerDir: "/Applications/Xcode.app/Contents/Developer"), [])
+        XCTAssertEqual(Native.xcode(developerDir: Paths.home), [])
+        let profile = try XCTUnwrap(IsolationProfile.make(env: env.merging(["SIMLESS_ISOLATE_READ": contents]) { $1 }))
+        XCTAssertTrue(try canRead("\(contents)/Developer/XCTest", profile))
+        XCTAssertFalse(try canRead("\(dir)/other/file", profile))
+        XCTAssertFalse(try canRead("\(contents)/Developer/XCTest", host()))
+    }
+
     // MARK: LaunchServices
 
     /// With the folders above the slot hidden, macOS cut the path: `/slot/Native/Dummy.app`.
