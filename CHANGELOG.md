@@ -23,6 +23,7 @@
 - **A test run prepares only the hosts it uses.** After a build it prepared all of `tests.hosts`, also for one test class. Hosts that a later run needs are prepared side by side then.
 - **A new worktree's first build copies the Swift packages** of the newest finished build of the same repository with the same `Package.resolved`, as an APFS clone, instead of fetching and unpacking them. If that fails, Xcode fetches them as before.
 - **A UI test target is built with its own Swift version.** It got the app's, so UI tests in Swift 5 did not build when the app was in Swift 6.
+- **An isolated host may read an Xcode in the user's home.** Test bundles load XCTest from the selected Xcode. On a Mac where it is in `~/Applications`, each test run stopped with "blocked by sandbox".
 
 ## 0.8.0 (2026-12-13)
 

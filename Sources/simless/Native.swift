@@ -317,11 +317,18 @@ enum Native {
     /// user's home (its worktree, its build folder, local packages outside it).
     private static func isolation(_ slot: SlotRecord) throws -> [String: String] {
         let ws = try workspace(slot)
-        var readable = [slot.worktree, Paths.workDir(forWorktree: slot.worktree)]
+        var readable = [slot.worktree, Paths.workDir(forWorktree: slot.worktree)] + xcode(developerDir: RuntimeBuild.developerDir)
         for p in ws.packages { readable.append(URL(fileURLWithPath: "\(slot.worktree)/\(p)").standardizedFileURL.path) }
         return ["SIMLESS_ISOLATE_SLOT": slot.dir, "SIMLESS_ISOLATE_USER_HOME": Paths.home,
                 "SIMLESS_ISOLATE_READ": readable.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }.joined(separator: "\n"),
                 "SIMLESS_ISOLATE_PORT": String(slot.port)]
+    }
+
+    /// Fork: an Xcode in the user's home, as on a Mac without administrator rights. Test bundles load XCTest from it.
+    static func xcode(developerDir: String) -> [String] {
+        let real = URL(fileURLWithPath: developerDir).resolvingSymlinksInPath().path
+        guard real.hasPrefix(Paths.home + "/"), real.hasSuffix(".app/Contents/Developer") else { return [] }
+        return [String(real.dropLast("/Developer".count))]
     }
 
     /// Fork: the slot's project, whose settings say what its hosts may do. An unreadable one stops the start.
